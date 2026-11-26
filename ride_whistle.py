@@ -21,6 +21,21 @@ WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tools', 'whis
 SAMPLE_RATE = 16000
 MAX_AUDIO_S = 30.0               # one call takes at most this much audio (the core cuts a phrase at 28 s)
 
+# The helper runs third-party code (the needle package): it gets only what a Python process needs to start, never the
+# gateway's environment (provider keys, tokens). PYTHON* covers PYTHONPATH/PYTHONHOME for a custom interpreter.
+_HELPER_ENV_KEEP = ('PATH', 'HOME', 'LANG')
+_HELPER_ENV_PREFIXES = ('LC_', 'PYTHON')
+
+
+def helper_env(base=None) -> dict:
+    """The Whistle helper's environment: an explicit minimal set from ``base`` (default ``os.environ``) plus
+    telemetry off and unbuffered output."""
+    base = os.environ if base is None else base
+    env = {k: v for k, v in base.items()
+           if k in _HELPER_ENV_KEEP or k.startswith(_HELPER_ENV_PREFIXES)}
+    env.update(NEEDLE_TELEMETRY='0', DO_NOT_TRACK='1', PYTHONUNBUFFERED='1')
+    return env
+
 
 class WhistleError(Exception):
     """The helper could not be started, timed out, or failed twice in a row."""
@@ -71,7 +86,7 @@ class WhistleEngine:
         if self.alive():
             return
         await self._kill()
-        env = dict(os.environ, NEEDLE_TELEMETRY='0', DO_NOT_TRACK='1', PYTHONUNBUFFERED='1')
+        env = helper_env()
         argv = [self.python, self.worker] + (['--weights', self.weights] if self.weights else []) + self.worker_args
         try:
             os.makedirs(self.scratch_dir, mode=0o700, exist_ok=True)

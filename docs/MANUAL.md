@@ -62,11 +62,9 @@ The panel hides by itself after 10 seconds untouched.
 3. A short rising tone plays, the current answer stops, a new conversation starts, and the page reloads.
 4. **Tap the orb once again** (iOS asks for this after every reload).
 
-The old conversation stays in your Hermes history, ending with **Ride Summary?** Answer **Yes** in Hermes Desktop
-(or type "yes") to get:
-- the ride's character against your own past rides,
-- a short story of the ride,
-- ideas, fixes and things to keep, quoted from what you said.
+The old conversation stays in your Hermes history. For a summary of the ride, ask your agent (for example
+"give me a summary of today's ride"): the ride's character against your own past rides, a short story of the ride,
+and ideas, fixes and things to keep, quoted from what you said.
 
 If the reset fails you hear two low notes. The conversation keeps working, and you can hold the bar again.
 

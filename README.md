@@ -32,8 +32,8 @@ parked: a restart drops the Ride connection. Full list with ranges: the settings
 | when the "doo, doo" thinking tone starts | `tone_first_s` | `1.2` s |
 | a slower or faster double tap to wake | `double_tap_ms` | `350` ms |
 | smoother reply audio (bigger start buffer) | `play_buffer_ms` | `250` ms |
-| no *Ride Summary?* question after a reset | `summary_prompt: false` | on |
 | the state word under the orb, for debugging | `show_word: true` | off |
+| behind `tailscale serve` (or another local proxy): count wrong keys per real client | `trusted_proxy: true` | off |
 
 **Feedback, bugs, ideas:** open an issue at
 [github.com/martyllmaccs-hash/Hermes-Ride-hackathon/issues](https://github.com/martyllmaccs-hash/Hermes-Ride-hackathon/issues).
@@ -113,16 +113,12 @@ edges and telemetry, not your audio.
 - **Reset** (WP6): a grey grabber sits near the bottom edge, above the iPhone's home indicator. Drag up from it and a
   long red bar labelled **RESET – NEW SESSION** and the MUTE button appear (they hide again after 10 s untouched). **Hold the red bar 3 s** (it
   fills while you hold; letting go or sliding off cancels): a short rising cue plays, the server interrupts Lana's
-  current turn, starts a new conversation through the gateway's own `/new` (the old session stays in the history;
-  a model/reasoning override on the Ride lane is cleared) and resets its own state, and the page reloads. Without an
+  current turn, starts a new conversation by sending the gateway an ordinary `/new` (the old session stays in the
+  history; a model/reasoning override on the Ride lane is cleared; when Hermes asks to confirm `/new`, the held bar
+  is the confirmation) and resets its own state, and the page reloads. Without an
   answer within 5 s it reloads anyway. After the reload iOS needs the setup tap again. If the
   server reports a failure you hear two low notes, the screen says which step failed, and you can hold the bar again;
   the conversation keeps working.
-- **Ride Summary?** (10 Nov; an AI summary in chat since round 3): just before the reset switches sessions, the old
-  session gets one last message, **Ride Summary?** (*"This ride session is closed. Want a summary of it?"*), with
-  *Yes* / *No* buttons. Nothing is summarised unless you say yes. Never spoken; skipped for a session with no turns;
-  a failure never blocks the reset. Off with `summary_prompt: false` (`RIDE_SUMMARY_PROMPT`). What *Yes* produces:
-  see *Ride Summary* below.
 - **Setup screens** (WP7): one tap on the pulsing orb starts everything (audio, mic, motion, GPS, link), no
   instruction text; the key form for a new browser shows the same orb above it.
 - **Conversation window**: after an answer the mic stays open for 10 s (longer while you are still speaking), so follow-ups need no wake word. While Lana is thinking the page plays a soft repeating "doo, doo" (the Hermes voice-mode "thinking" blubs): first one `tone_first_s` (default 1.2 s, `RIDE_TONE_FIRST_S`, 0 to 30) after the thinking cue, so a quick answer never hears it, then one every 4 to 6 s until the reply starts (no spoken "still working", no separate extended state).
@@ -163,25 +159,17 @@ quota, turn, why}`, `token` (never logged), `token_error`, `stt_backoff`, **bina
 the page drops everything of an old epoch.
 
 ## Ride Summary
-At a reset (with `summary_prompt` on and at least one turn in the session) the plugin appends one assistant message to
-the **old** Ride session: the question, a small Yes / No widget (an inline preview in Hermes Desktop) and the paths of
-that session's ride logs. The plugin itself summarises nothing and calls no model.
+Ask the agent for one in any session (for example *"give me a summary of today's ride"*); the plugin itself
+summarises nothing and calls no model. A good answer comes in chat (no HTML poster, no map, no stats table), in three
+parts: the ride's **character** against the rider's own baseline (from the tool below), **the ride** as a short story
+from the conversation and the log, and **ideas / fix / maintain** lists quoted from what the rider said.
 
-- **Yes** sends a prepared prompt into that old session, so the agent that held the ride's conversation answers
-  **in chat** (no HTML poster, no map, no stats table), in three parts:
-  1. **Ride character**: a label and what it means, in plain words against the rider's own baseline; the numbers
-     stay in the background and the caveats are said.
-  2. **The ride**: a short story from the conversation and the log.
-  3. **Ideas / Fix / Maintain**: three short lists pulled from the ride's conversation, each item with the rider's
-     own words quoted or the time it was said, so it can be checked. They are listed only: the prompt tells the agent
-     to write nothing to any file.
+A reset writes nothing into the closed session: Hermes has no public way for a plugin to add a message to another
+session, so the earlier *Ride Summary?* yes/no card at a reset was removed for the catalog release.
 
-  A session without telemetry gets parts 2 and 3 only. **No** sends "No ride summary, thanks." Typing "yes" instead
-  of clicking also works as an answer, but then the agent sees only the question and the log paths, not the prepared
-  three-part prompt.
-- **The `ride_character` tool**: the prompt tells the agent to run
+- **The `ride_character` tool**: the agent runs
   `python3 <plugin folder>/tools/ride_character.py <this session's ride logs> --rides-dir <the rides folder> --json`
-  first and to use its JSON. So the agent needs a shell tool and a `python3` on its path; the tool is pure standard
+  and uses its JSON. So the agent needs a shell tool and a `python3` on its path; the tool is pure standard
   library (`ride_character.py`), reads the 1 Hz ride logs, writes nothing, and can be run by hand:
   `tools/ride_character.py <ride log>... [--rides-dir DIR] [--json]` (several logs of one session are joined as one
   ride; JSON is the only output format). From each ride it takes duration, moving time, distance, the share of time
@@ -283,7 +271,7 @@ Secrets (profile-scoped, e.g. `.env` or your secret manager), then restart that 
 | `RIDE_SHOW_WORD` | `true` shows the state word (sleep, listening, …) under the orb, for debugging; default off |
 | `RIDE_DOUBLE_TAP_MS` | the wake double tap: the second tap must start within this many ms of the first, default `350` (150 to 1000) |
 | `RIDE_CUE_GAIN` | loudness of cues and status clips relative to their files, `0`–`1`, default `0.5` (the reply voice is not affected; applied on the phone, no re-render) |
-| `RIDE_SUMMARY_PROMPT` | `true` (default): a reset leaves a *Ride Summary?* yes/no question as the old session's last message; `false` = off |
+| `RIDE_TRUSTED_PROXY` | `true` when a local reverse proxy (`tailscale serve`) is in front: the key form's lockout then counts the client in that proxy's last `X-Forwarded-For` hop; default `false` = the header is ignored and the peer address is counted (with no proxy, any local process could send the header) |
 | `RIDE_TTS_ENGINE` | `auto` (default), `hermes`, `direct` |
 | `RIDE_VOICE_ID`, `RIDE_TTS_MODEL` | default: `tts.elevenlabs.*` from config.yaml, else ElevenLabs defaults |
 | `RIDE_RIDER_NAME` | how the context line names you, default "the rider" |
@@ -297,7 +285,8 @@ The same keys work under `platforms.ride.extra` in `config.yaml` (lower-case nam
 ```bash
 tailscale serve --bg --https=8447 http://127.0.0.1:8790
 ```
-On the phone open `https://<machine>.<tailnet>.ts.net:8447/` and type `RIDE_ACCESS_KEY` into the form once per
+Set `trusted_proxy: true` (`RIDE_TRUSTED_PROXY`) with this, so the key form's lockout counts each phone, not the
+proxy. On the phone open `https://<machine>.<tailnet>.ts.net:8447/` and type `RIDE_ACCESS_KEY` into the form once per
 browser (it sets an HttpOnly, Secure, SameSite=Strict cookie for 30 days). Key links (`/?k=…`) are retired and refused:
 a key in a URL ends up in chat history and proxy logs. Wrong keys are bounded: 5 per client, then a lock from 60 s
 that doubles (max 1 h); 30 wrong keys in 15 min from all clients lock the form for everyone until they age out.
@@ -450,17 +439,13 @@ rendered once with `tools/render_status_clips.py`.
 - **Network listener**: HTTP + WebSocket on `RIDE_HOST:RIDE_PORT` (default `127.0.0.1:8790`) for the page, its
   assets and `/graph`, all behind `RIDE_ACCESS_KEY` (typed into the key form once per browser, then a cookie). Anyone
   with the key can talk to your agent as `rider` and reset its Ride conversation: treat it like a password.
-- **Hooks**: `pre_llm_call`, `pre_tool_call`, `post_tool_call`, `post_api_request`. They act only for ride sessions,
-  read only the tool **name** and token counts (never tool arguments or results), and only send state frames.
+- **Hooks**: `pre_llm_call`, `pre_tool_call`, `post_tool_call`, `post_api_request`, `on_session_reset`. They act only
+  for ride sessions, read only the tool **name**, token counts and the reset's session ids (never tool arguments or
+  results), and only send state frames.
 - **Reads outside its own data**: Hermes's `config.yaml` via `hermes_cli.config.load_config` (`tts.*`,
   `approvals.timeout`, and `stt.providers.whistle.command` for the default Whistle interpreter and weights paths
   only); audio files Hermes hands to `send_voice`.
-- **Writes** to the session history: at a reset, one *Ride Summary?* assistant row in the old Ride session (the
-  gateway's own transcript store). Its *Yes* button sends a prompt that asks that session's agent to run
-  `tools/ride_character.py` over the ride logs (read-only) and to answer in chat; the ride's conversation and log
-  then go to your model provider like any other turn of that session.
-- **Writes** under `<hermes home>/plugin-data/hermes-ride/`: `summaries/prompt-<session>.html` (the yes/no
-  widget), `whistle/` (Whistle only: one temporary WAV per phrase, deleted after it), `logs/turns.jsonl` (turns, transcripts, dropped
+- **Writes** under `<hermes home>/plugin-data/hermes-ride/`: `whistle/` (Whistle only: one temporary WAV per phrase, deleted after it), `logs/turns.jsonl` (turns, transcripts, dropped
   utterances, usage, ride summaries; rotated 5 MB × 3) and `rides/<ride>.jsonl` (the 1 Hz ride logs; not rotated —
   delete old rides yourself). The phone keeps its own copy of each ride in IndexedDB.
 - **Phone-side downloads**: the page loads only from your server (cues, clips, the wake engine and model in
@@ -488,7 +473,6 @@ rendered once with `tools/render_status_clips.py`.
   0.5–4.4 s for a 4.4 s phrase and 1.8–14.2 s for a 9.4 s phrase, measured on a busy 4-core host (see *Wiring*,
   speech-to-text). `RIDE_WHISTLE_TIMEOUT_S` (20 s) is the guard. **Untested**: a real phone, the upload of the gated
   PCM over a mobile network, and accuracy with a helmet microphone at speed.
-- Ride Summary: the *Yes* click and the reply in Hermes Desktop, and the summary on a real ride, are **untested**.
 - One phone page at a time per gateway profile; the newest page wins. Not tested inside a multiplexed gateway as a
   secondary profile.
 - Language detection: Scribe's reported language is forwarded but not relied on (it mislabelled English as `zh`

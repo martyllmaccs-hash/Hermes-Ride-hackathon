@@ -19,9 +19,11 @@ from harness import KEY, start_core, stop_core, tmpdir  # noqa: E402
 
 
 class Auth(unittest.IsolatedAsyncioTestCase):
+    trusted_proxy = True     # these tests stand for phones behind tailscale serve (X-Forwarded-For per phone)
+
     async def asyncSetUp(self):
         self._tmp = tmpdir()
-        self.srv, self.core, _ = await start_core(self._tmp.name)
+        self.srv, self.core, _ = await start_core(self._tmp.name, trusted_proxy=self.trusted_proxy)
         self.base = str(self.srv.make_url('')).rstrip('/')
         self.s = ClientSession()
         self.logs = []
@@ -186,6 +188,37 @@ class Auth(unittest.IsolatedAsyncioTestCase):
         import inspect
         import ride_core
         self.assertIn('access_log=None', inspect.getsource(ride_core.RideServer.start))
+
+
+
+class AuthNoProxy(unittest.IsolatedAsyncioTestCase):
+    """Catalog review (recommended item): with no proxy configured (the default) X-Forwarded-For is never trusted, so a
+    local process cannot rotate its identity past the lockout by sending the header. (Auth's helpers, not its tests:
+    those stand for separate phones behind a proxy.)"""
+    trusted_proxy = False
+    asyncSetUp, asyncTearDown, req, limiter, post_key = (Auth.asyncSetUp, Auth.asyncTearDown, Auth.req, Auth.limiter,
+                                                         Auth.post_key)
+
+    async def test_wrong_keys_lock_the_client_out_then_back_off(self):
+        lim, now = self.limiter()
+        for i in range(5):
+            self.assertEqual(await self.post_key('not-the-key-0000000000', f'203.0.113.{i}'), (403, False))
+        self.assertEqual(await self.post_key(KEY, '198.51.100.7'), (429, False))   # a "new" header is the same peer
+
+    async def test_parallel_guesses_are_bounded_too(self):
+        self.limiter()
+        res = await asyncio.gather(*[self.post_key('guess-%016d' % i, f'203.0.113.{i}') for i in range(30)])
+        self.assertEqual([st for st, _ in res].count(403), 5)
+        self.assertEqual([st for st, _ in res].count(429), 25)
+
+    def test_the_header_is_read_only_when_trusted(self):
+        import ride_core
+        req = type('R', (), {'remote': '127.0.0.1', 'headers': {'X-Forwarded-For': '203.0.113.5, 198.51.100.7'}})()
+        self.assertEqual(ride_core.auth_client(req), '127.0.0.1')
+        self.assertEqual(ride_core.auth_client(req, False), '127.0.0.1')
+        self.assertEqual(ride_core.auth_client(req, True), '198.51.100.7')
+        req.remote = '192.0.2.9'                                   # not loopback: the peer, trusted or not
+        self.assertEqual(ride_core.auth_client(req, True), '192.0.2.9')
 
 
 if __name__ == '__main__':

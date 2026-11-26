@@ -129,6 +129,7 @@ DEFAULTS = {
     # lane is freed (the gateway step finishes in the background). Replies with no running turn this long after a
     # reset are the old conversation's stragglers: not spoken.
     'reset_timeout_s': 45.0, 'reset_quiet_s': 5.0,
+    'trusted_proxy': False,           # trust X-Forwarded-For from a loopback peer (a local reverse proxy in front)
     # W9 prices (USD), https://elevenlabs.io/pricing/api read 2026-11-08; override per plan
     'price_stt_per_hour': 0.39, 'price_tts_per_1k_chars': 0.04,
 }
@@ -1841,11 +1842,13 @@ class AuthLimiter:
             self.clients.popitem(last=False)
 
 
-def auth_client(request):
-    """The client an attempt is counted against: the peer, or behind a local reverse proxy (tailscale serve) the
-    last X-Forwarded-For hop, the one the proxy itself appended (earlier hops are the client's own words)."""
+def auth_client(request, trusted_proxy=False):
+    """The client an attempt is counted against: the peer. Only with ``trusted_proxy`` on (a local reverse proxy such as
+    tailscale serve is configured in front) and a loopback peer, the last X-Forwarded-For hop instead, the one that
+    proxy appended (earlier hops are the client's own words). Off by default: with no proxy in front, any local
+    process could send the header and rotate its identity past the lockout."""
     remote = request.remote or ''
-    xff = request.headers.get('X-Forwarded-For', '')
+    xff = request.headers.get('X-Forwarded-For', '') if trusted_proxy else ''
     if xff and remote in ('127.0.0.1', '::1', '::ffff:127.0.0.1'):
         return xff.split(',')[-1].strip() or remote
     return remote
@@ -1894,7 +1897,7 @@ def make_app(core, key):
                 k = (await request.post()).get('k', '')
             except Exception:
                 k = ''
-            client = auth_client(request)
+            client = auth_client(request, core.cfg.get('trusted_proxy'))
             wait = limiter.wait_s(client)
             if wait > 0:                        # locked out: the key is not even compared
                 log.warning('key form locked for %s (%.0f s)', client, wait)

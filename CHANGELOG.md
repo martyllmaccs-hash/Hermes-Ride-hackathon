@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### Catalog review (PR #153414, from `37c4c678`)
+- **Reset without private gateway internals**: the phone's reset now cancels the lane's turn with
+  `cancel_session_processing(...)` and submits an ordinary inbound `/new` through `handle_message`, so the gateway's
+  own slash handling runs it. When Hermes asks to confirm `/new` (`approvals.destructive_slash_confirm`), the adapter
+  answers "once" for that one prompt through `send_slash_confirm` / `tools.slash_confirm.resolve` (the held bar is the
+  rider's confirmation). Completion comes from the public `on_session_reset` plugin hook; the banner and any error
+  text are replies to the reset event and are dropped in `send()`. Keys come from `self._event_session_key(event)`.
+  No more `runner._handle_reset_command`, `_session_key_for_source`, `_session_model_override` or
+  `session_store.peek_session_id`; the reset log no longer has `override_left`.
+- **No write into another session**: the *Ride Summary?* card that was appended to the old session's transcript
+  (`runner.async_session_store.append_to_transcript`) is removed, with the `summary_prompt` /
+  `RIDE_SUMMARY_PROMPT` setting and its widget file. A ride summary is now asked for in chat; the
+  `ride_character` tool is unchanged.
+- **Background review from public metadata only**: the `TurnRunner._make_bg_review_callbacks` code-object
+  inspection and the `sys._getframe` stack walk are gone. An interim send whose text starts with the 💾 glyph is the
+  review (not spoken); any other review line is spoken until core tags review sends in their metadata.
+- **Whistle helper environment**: the third-party `needle` helper no longer inherits the gateway's environment
+  (`dict(os.environ, ...)`, which held every provider key). It gets PATH, HOME, LANG, `LC_*` and `PYTHON*`, plus
+  `NEEDLE_TELEMETRY=0`, `DO_NOT_TRACK=1`, `PYTHONUNBUFFERED=1`.
+- **Login lockout and `X-Forwarded-For`** (recommended item): the header is trusted only with the new
+  `trusted_proxy` setting (`RIDE_TRUSTED_PROXY`, default off) and a loopback peer. Behind `tailscale serve`, set it
+  to `true`.
+
 ### Changed
 - Increased the microphone VAD's default silence hangover from **600 ms to 2000 ms** in both the browser gate and server-provided configuration. Riders can pause longer between words before the phone declares the utterance ended. This is a shared/public default, not a hidden per-install adjustment.
 - Exposed `platforms.ride.extra.vad_hangover_ms` (`RIDE_VAD_HANGOVER_MS`), range 0–5000 ms, so installers can tune or revert the hangover. The default and invalid-value fallback are 2000 ms; setting 600 restores the previous timing. Gateway restart and phone reload are required for a changed configuration.

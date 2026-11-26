@@ -21,6 +21,7 @@ provides_hooks:
   - pre_tool_call
   - post_tool_call
   - post_api_request
+  - on_session_reset
 python_dependencies:
   - "aiohttp>=3.9,<4"
 requires_env:
@@ -66,9 +67,9 @@ optional_env:
     description: "The wake word: hey hermes (default) or hey lana; unknown names fall back to hey hermes"
     prompt: "Wake word"
     password: false
-  - name: RIDE_SUMMARY_PROMPT
-    description: "At a reset, leave a 'Ride Summary?' yes/no question as the old session's last message (default true). Yes asks that session's agent for the summary in chat"
-    prompt: "Ride Summary prompt at reset"
+  - name: RIDE_TRUSTED_PROXY
+    description: "true when a local reverse proxy (tailscale serve) is in front: the key form's lockout counts the client from its X-Forwarded-For hop (default false: the header is ignored)"
+    prompt: "Behind a local reverse proxy"
     password: false
   - name: RIDE_ORB_DESIGN
     description: "The phone's orb design (default simple; unknown names fall back to simple)"

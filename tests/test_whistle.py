@@ -13,6 +13,7 @@ import sys
 import time
 import unittest
 import wave
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from harness import (FakeAgent, FakeElevenLabs, FakeWhistle, Phone, read_jsonl, start_core,  # noqa: E402
@@ -444,6 +445,9 @@ for line in sys.stdin:
         sys.exit(1)
     if mode == 'hang':
         time.sleep(30)
+    if mode == 'env':
+        print(json.dumps({'id': req['id'], 'text': ','.join(sorted(os.environ)), 'ms': 3}), flush=True)
+        continue
     size = os.path.getsize(req['wav'])
     print(json.dumps({'id': req['id'], 'text': 'run %d size %d lang %s' % (n, size, req['language']), 'ms': 3}),
           flush=True)
@@ -477,6 +481,28 @@ class Engine(unittest.IsolatedAsyncioTestCase):
         finally:
             await e.close()
         self.assertFalse(e.alive())
+
+    async def test_the_helper_gets_a_minimal_environment_never_the_gateways_keys(self):   # catalog review item 4
+        leak = {'OPENAI_API_KEY': 'sk-not-for-needle', 'ELEVENLABS_API_KEY': 'el-not-for-needle',
+                'GITHUB_TOKEN': 'ghp-not-for-needle', 'LC_ALL': 'C.UTF-8', 'LANG': 'C.UTF-8'}
+        with mock.patch.dict(os.environ, leak):
+            e = self.engine('env')
+            try:
+                text, _ = await e.transcribe(FRAME)
+            finally:
+                await e.close()
+        names = set(text.split(','))
+        self.assertFalse(names & {'OPENAI_API_KEY', 'ELEVENLABS_API_KEY', 'GITHUB_TOKEN'})
+        self.assertTrue({'NEEDLE_TELEMETRY', 'DO_NOT_TRACK', 'PYTHONUNBUFFERED', 'PATH', 'LANG', 'LC_ALL'} <= names)
+        allowed = {'PATH', 'HOME', 'LANG'}
+        self.assertEqual(sorted(n for n in names if n not in allowed and not n.startswith(('LC_', 'PYTHON'))
+                                and n not in ('NEEDLE_TELEMETRY', 'DO_NOT_TRACK')), [])
+
+    def test_helper_env_is_an_explicit_list(self):
+        env = ride_whistle.helper_env({'PATH': '/bin', 'HOME': '/h', 'LANG': 'C', 'LC_CTYPE': 'C', 'PYTHONPATH': '/p',
+                                       'HERMES_HOME': '/x', 'ANTHROPIC_API_KEY': 'k', 'DO_NOT_TRACK': '0'})
+        self.assertEqual(env, {'PATH': '/bin', 'HOME': '/h', 'LANG': 'C', 'LC_CTYPE': 'C', 'PYTHONPATH': '/p',
+                               'NEEDLE_TELEMETRY': '0', 'DO_NOT_TRACK': '1', 'PYTHONUNBUFFERED': '1'})
 
     async def test_a_helper_that_died_is_restarted_once(self):
         e = self.engine('die_once')

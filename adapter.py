@@ -14,18 +14,12 @@ from __future__ import annotations
 import asyncio
 import collections
 import dataclasses
-import functools
-import html
-import importlib
 import importlib.util
-import inspect
 import logging
 import mimetypes
 import os
 import re
-import sys
 import threading
-import time
 import uuid
 import weakref
 from typing import Any, Optional
@@ -48,45 +42,19 @@ _TRUTHY = {'1', 'true', 'yes', 'on'}
 _AUDIO_MIME = {'.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.m4a': 'audio/mp4', '.aac': 'audio/aac',
                '.ogg': 'audio/ogg', '.opus': 'audio/ogg', '.flac': 'audio/flac'}
 _MAX_VOICE_FILE = 8 << 20
-# R3-1 / AUD-R3-04: Hermes's background-review / memory summary ("Self-improvement review: ...", locale key
-# display.review.summary_callback; "Memory updated") reaches send() as an interim send whose metadata is the same as
-# the model's own interim lines (spoken): {"_interim_send": True}; non_conversational is set for Discord only. The
-# review always comes from one producer, gateway/run_turn_runner.py TurnRunner._make_bg_review_callbacks ->
-# deliver() -> _send_status_text() -> adapter.send(). send() identifies that producer while it is calling (its frame
-# is on the stack; the coroutine itself runs later on the loop), whatever the text looks like. The leading-glyph rule
-# (interim + "\U0001f4be") is only the backup for a Hermes without that producer.
+# R3-1 / AUD-R3-04: Hermes's background-review / memory summary ("\U0001f4be Self-improvement review: ...", locale key
+# display.review.summary_callback; "\U0001f4be Memory updated") reaches send() as an interim send: metadata
+# {"_interim_send": True}, the same as the model's own interim lines (spoken). Only public send metadata is read here:
+# an interim send whose text starts with the review glyph is the review (not spoken); anything else is spoken. A core
+# metadata tag for review sends would make this exact (proposed upstream); until then a review line without the glyph
+# is spoken.
 _REVIEW_LINE = re.compile('^\\s*\U0001f4be')
-_REVIEW_PRODUCER = ('gateway.run_turn_runner', '_make_bg_review_callbacks.<locals>.deliver')
 
 
-@functools.lru_cache(maxsize=1)
-def _review_producer_known() -> bool:
-    """This Hermes has the background-review producer send() recognises (checked once)."""
-    try:
-        mod = sys.modules.get(_REVIEW_PRODUCER[0]) or importlib.import_module(_REVIEW_PRODUCER[0])
-        fn = mod.TurnRunner._make_bg_review_callbacks
-        return any(getattr(c, 'co_qualname', '').endswith(_REVIEW_PRODUCER[1]) for c in fn.__code__.co_consts)
-    except Exception:
-        return False
-
-
-def _from_review_producer(depth: int = 40) -> bool:
-    """True when the review producer's deliver() is on the calling stack."""
-    f = sys._getframe(1)
-    while f is not None and depth > 0:
-        if (f.f_globals.get('__name__') == _REVIEW_PRODUCER[0]
-                and getattr(f.f_code, 'co_qualname', '').endswith(_REVIEW_PRODUCER[1])):
-            return True
-        f, depth = f.f_back, depth - 1
-    return False
-
-
-def _notice_kind(metadata: Optional[dict], content: str, from_producer: bool = False) -> Optional[str]:
+def _notice_kind(metadata: Optional[dict], content: str) -> Optional[str]:
     """'review' for the background review, else None (spoken)."""
-    if from_producer:
+    if (metadata or {}).get('_interim_send') and _REVIEW_LINE.match(content or ''):
         return 'review'
-    if not _review_producer_known() and (metadata or {}).get('_interim_send') and _REVIEW_LINE.match(content or ''):
-        return 'review'                         # backup only: this Hermes has no recognisable producer
     return None
 
 
@@ -184,8 +152,8 @@ def core_config(extra: dict, hermes_cfg: dict) -> dict:
         'orb_motion': orb_motion,     # P4: gain of the orb's motion physics on the phone (0 = off, 1, up to 2)
         'wake_word': rl.wake_word(get('wake_word', 'RIDE_WAKE_WORD', rl.DEFAULT_WAKE_WORD))['key'],   # Hermes-Ride
         'show_word': str(get('show_word', 'RIDE_SHOW_WORD', '')).strip().lower() in _TRUTHY,   # WP5: debug word
-        # P3 (10 Nov): at a reset, a "Ride Summary?" yes/no row is left as the old session's last message (default on)
-        'summary_prompt': str(get('summary_prompt', 'RIDE_SUMMARY_PROMPT', 'true')).strip().lower() in _TRUTHY,
+        # a local reverse proxy (tailscale serve) is in front: the lockout counts its X-Forwarded-For client
+        'trusted_proxy': str(get('trusted_proxy', 'RIDE_TRUSTED_PROXY', 'false')).strip().lower() in _TRUTHY,
         'price_stt_per_hour': max(0.0, num('price_stt_per_hour', 'RIDE_PRICE_STT_PER_HOUR', 0.39)),
         'price_tts_per_1k_chars': max(0.0, num('price_tts_per_1k_chars', 'RIDE_PRICE_TTS_PER_1K', 0.04)),
         'voice_id': str(get('voice_id', 'RIDE_VOICE_ID', el.get('voice_id') or 'JBFqnCBsd6RMkjVDRZzb')),
@@ -198,59 +166,6 @@ def core_config(extra: dict, hermes_cfg: dict) -> dict:
     return cfg
 
 
-
-def ride_character_tool_path() -> str:
-    """The installed plugin's own tools/ride_character.py: the summary prompt tells the agent to run this path."""
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tools', 'ride_character.py')
-
-
-def summary_yes_prompt(logs, poster_path=None) -> str:
-    """P3/B3 (10 Nov): the prompt the Yes button sends into the old Ride session (the agent there has the ride's
-    conversation). No HTML poster any more: the agent answers in chat with the ride's character against the rider's
-    own baseline, the ride as a story, and Ideas / Fix / Maintain from this conversation (listed only)."""
-    tool = ride_character_tool_path()
-    if logs:
-        data = ("This session's ride log(s), 1 Hz JSON lines (t epoch ms, spd km/h, lon_g G with negative = "
-                "braking, lean deg, d_m m, acc m, cal, ev): " + ', '.join(logs) + '.')
-        char = ("Run this command first and use its JSON (label, why, vs, baseline_rides, caveats, features):\n"
-                f"    python3 {tool} " + ' '.join(logs) + " --rides-dir " + os.path.dirname(logs[0]) + " --json\n"
-                "Several logs given together are one ride; the baseline is the rider's other rides there.")
-    else:
-        data = 'There is no telemetry for this session.'
-        char = 'Skip the ride-character part: there is no ride log for this session.'
-    return ('Yes, make the Ride Summary for this ride. ' + data + '\n' + char + '\n'
-            'Then answer IN CHAT, in three parts, as plain text: no map, no stats table, no page to open:\n'
-            "1. **Ride character**: the label and what it means, in plain words against the rider's own baseline. "
-            'Keep the numbers in the background (no table); say the caveats the tool reports, and say plainly when '
-            'there is not enough history yet.\n'
-            '2. **The ride**: a short story of this ride from this conversation and the log (where it went, what was '
-            'talked about, memorable moments), a few sentences.\n'
-            "3. **Ideas / Fix / Maintain**: three short lists from this ride's conversation: new things to try, "
-            "bugs and problems raised, and things that work and must keep working. Every item quotes the rider's "
-            'own words or says when it was said, so it can be checked. List them only: write nothing to any file.\n'
-            'If there is no telemetry, do parts 2 and 3 only. Private to this session: the rider only.')
-
-
-def summary_widget_html(yes_prompt: str, no_prompt: str) -> str:
-    """P3: two big buttons for Hermes Desktop's inline preview; the frame supplies theme vars and font."""
-    y, n = html.escape(yes_prompt, quote=True), html.escape(no_prompt, quote=True)
-    return f"""<!doctype html><meta charset="utf-8">
-<style>
-.rs{{display:flex;gap:12px;padding:4px 0}}
-.rs button{{font:inherit;font-size:16px;font-weight:600;padding:12px 28px;border-radius:12px;cursor:pointer;
-  border:1px solid var(--border);background:var(--card);color:var(--foreground)}}
-.rs button.y{{background:var(--accent);color:var(--card);border-color:var(--accent)}}
-.rs button:disabled{{opacity:.4;cursor:default}}
-</style>
-<div class="rs">
-  <button class="y" data-hermes-send="{y}">Yes, make the summary</button>
-  <button data-hermes-send="{n}">No</button>
-</div>
-<script>
-document.querySelectorAll('.rs button').forEach(b => b.addEventListener('click', () =>
-  document.querySelectorAll('.rs button').forEach(x => x.disabled = true)));
-</script>
-"""
 
 class RideAdapter(BasePlatformAdapter):
     """One phone page = one chat (``RIDE_CHAT_ID``), one user (``RIDE_USER_ID``)."""
@@ -267,6 +182,10 @@ class RideAdapter(BasePlatformAdapter):
         self._streams: dict[int, Any] = {}         # id(StreamingTTSHandle) -> core PCM stream
         self._seq = 0
         self._boot = uuid.uuid4().hex[:6]
+        self._reset_ids: collections.deque = collections.deque(maxlen=8)   # message ids of the phone's own /new
+        self._reset_waiting: Optional[asyncio.Future] = None   # set by the on_session_reset hook for the Ride lane
+        self._reset_wait_s = 40.0                  # inside the core's reset_timeout_s (45 s)
+        self._bg_tasks: set = set()
         _ADAPTERS.add(self)
 
     @property
@@ -292,10 +211,8 @@ class RideAdapter(BasePlatformAdapter):
             from plugins.plugin_storage import plugin_data_dir
             cfg['log_dir'] = str(plugin_data_dir(PLUGIN_NAME) / 'logs')
             cfg['ride_dir'] = str(plugin_data_dir(PLUGIN_NAME) / 'rides')
-            self._summary_dir = str(plugin_data_dir(PLUGIN_NAME) / 'summaries')   # P3: the prompt widgets
         except Exception as e:
             log.warning('ride: no plugin data dir, turn log off: %s', e)
-        self._summary_prompt = cfg['summary_prompt']
         self.server = RideServer(cfg, self._submit, _secret, key, reset=self._reset_lane)
         try:
             port = await self.server.start()
@@ -352,15 +269,15 @@ class RideAdapter(BasePlatformAdapter):
     # ------------------------------------------------------------ WP6 (D5, P6): the phone's reset, gateway part
     async def _reset_lane(self) -> dict:
         """Called by the core after the phone held the reset bar (epoch and socket already checked there). In order:
-        interrupt the lane's running turn (``cancel_session_processing``), then the gateway's own ``/new``
-        (``_handle_reset_command``: stops the owner turn, archives the old session and opens a new one, clears the
-        lane's model/reasoning override and other conversation state through its conversation-scope funnel). Its banner
-        is dropped: nothing is spoken. The core resets its own state after this returns. Private gateway APIs: feature-
-        detected; any failure returns the step that failed and stops there (the old session is never deleted here)."""
-        runner = getattr(self, 'gateway_runner', None)
-        new = getattr(runner, '_handle_reset_command', None) if runner is not None else None
+        interrupt the lane's running turn (``cancel_session_processing``), then an ordinary inbound ``/new`` through
+        ``handle_message`` so the gateway's own slash handling runs it (it archives the old session, opens a new one and
+        clears the lane's conversation state). Held 3 s on the phone, the bar is the rider's confirmation: when the
+        gateway asks to confirm this ``/new`` (``send_slash_confirm``), the adapter answers "once" for it. The banner and
+        any error text, replies to this event, are dropped in ``send()``: nothing is spoken. Done when the gateway's
+        ``on_session_reset`` hook reports the new session; a reply without that hook means ``/new`` failed. The core
+        resets its own state after this returns; the old session is never deleted here."""
         cancel = getattr(self, 'cancel_session_processing', None)
-        if not callable(new) or not callable(cancel):
+        if getattr(self, 'gateway_runner', None) is None or not callable(cancel):
             log.warning('ride: reset: this gateway has no /new path or turn cancel for plugins')
             return {'ok': False, 'step': 'unsupported'}
         self._seq += 1
@@ -370,72 +287,72 @@ class RideAdapter(BasePlatformAdapter):
                                    message_id=mid)
         event = MessageEvent(text='/new', message_type=MessageType.TEXT, source=source, message_id=mid,
                              user_id=self.user_id, user_name=source.user_name)
-        res = {'ok': False, 'old': self._lane_session_id(runner, source)}
         try:
             await cancel(self._event_session_key(event), release_guard=True, discard_pending=True)
         except Exception as e:
             log.warning('ride: reset: interrupting the turn failed: %s', redact(repr(e))[:160])
-            return {**res, 'step': 'interrupt'}
+            return {'ok': False, 'step': 'interrupt'}
         self._event_turns.clear()
+        loop = asyncio.get_running_loop()
+        done = self._reset_waiting = loop.create_future()
+        self._reset_ids.append(mid)
         try:
-            await new(event)
+            await self._wait_session_idle(event)
+            await self.handle_message(event)
+            info = await asyncio.wait_for(asyncio.shield(done), self._reset_wait_s)
+        except asyncio.TimeoutError:
+            log.warning('ride: reset: the gateway did not report a new session in %.0f s', self._reset_wait_s)
+            return {'ok': False, 'step': 'new'}
         except Exception as e:
             log.warning('ride: reset: /new failed: %s', redact(repr(e))[:160])
-            return {**res, 'step': 'new'}
-        # after /new, not before: /new stops the owner turn, and an interrupted reply is stored as it unwinds. Posted
-        # first, that late reply landed after the prompt (11 Nov ride), so the card was not the old session's last row
-        await self._post_summary_prompt(runner, res['old'])
-        override = None
-        try:
-            override = runner._session_model_override(runner._session_key_for_source(source))
-        except Exception:
-            pass
-        return {**res, 'ok': True, 'new': self._lane_session_id(runner, source), 'override_left': bool(override)}
+            return {'ok': False, 'step': 'new'}
+        finally:
+            if self._reset_waiting is done:
+                self._reset_waiting = None
+        return {'ok': True, 'old': info.get('old'), 'new': info.get('new')}
 
-    # ------------------------------------------------------------ P3 (10 Nov): the Ride Summary question at a reset
-    async def _post_summary_prompt(self, runner, old_sid) -> None:
-        """Right after the session switch, leave a 'Ride Summary?' yes/no question as the old session's last message;
-        the rider chooses whether to confirm. Appends one assistant row to the old session (never spoken,
-        never sent through ``send()``): a Yes/No widget (``::preview`` of an HTML file with ``data-hermes-send``
-        buttons, for Hermes Desktop) plus a plain line so typing "yes" works too. Nothing is generated here: the poster
-        is made by the agent only if the rider says yes. Best effort: any failure is logged and the reset goes on."""
-        core = self.core
-        if not getattr(self, '_summary_prompt', True) or core is None or not old_sid or not core.session_turns:
+    def _reset_reported(self, old_sid, new_sid) -> None:
+        """On the loop: the gateway's on_session_reset hook for the Ride lane (the phone's /new went through)."""
+        done = self._reset_waiting
+        if done is not None and not done.done():
+            done.set_result({'old': str(old_sid)[:64] if old_sid else None,
+                             'new': str(new_sid)[:64] if new_sid else None})
+
+    def _reset_reply(self, reply_to: str, content: str) -> None:
+        """A reply to the phone's /new reached send(). After the hook it is the banner; before it, the gateway answered
+        without resetting (an error): fail the reset unless the hook still arrives within a moment."""
+        log.info('ride: reset: gateway reply to /new dropped (%d chars, not spoken)', len(content or ''))
+        done = self._reset_waiting
+        if done is None or done.done():
             return
-        store = getattr(runner, 'async_session_store', None)
-        folder = getattr(self, '_summary_dir', None)
-        rides = list(core.session_rides)
-        ok = False
-        try:
-            if store is None or not folder:
-                raise RuntimeError('no session store or data dir')
-            logs = [p for p in (core.ridelog.path(r) for r in rides) if p and os.path.isfile(p)] or \
-                   [p for p in (core.ridelog.path(r) for r in rides) if p]
-            safe = re.sub(r'[^A-Za-z0-9_.-]', '_', str(old_sid))[:80]
-            os.makedirs(folder, exist_ok=True)
-            widget = os.path.join(folder, f'prompt-{safe}.html')
-            with open(widget, 'w', encoding='utf-8') as f:
-                f.write(summary_widget_html(summary_yes_prompt(logs), 'No ride summary, thanks.'))
-            lines = ['**Ride Summary?**', '', 'This ride session is closed. Want a summary of it?', '',
-                     f'::preview{{file="{widget}"}}', '',
-                     'Or just reply **yes**. Ride log: ' + (', '.join(f'`{p}`' for p in logs) if logs
-                                                           else 'none (no telemetry this session).')]
-            await asyncio.wait_for(store.append_to_transcript(old_sid, {
-                'role': 'assistant', 'content': '\n'.join(lines), 'timestamp': time.time()}), 5.0)
-            ok = True
-        except Exception as e:
-            log.warning('ride: reset: Ride Summary prompt not written: %s', redact(repr(e))[:160])
-        core.turns.write({'event': 'summary_prompt', 'at': rl.now(), 'ok': ok, 'session': str(old_sid)[:64],
-                          'rides': len(rides)})
 
-    @staticmethod
-    def _lane_session_id(runner, source) -> Optional[str]:
-        """The Ride lane's gateway session id, for the reset log only (None when the gateway does not say)."""
+        def fail():
+            if not done.done():
+                done.set_exception(RuntimeError('the gateway answered /new without a session reset'))
+        asyncio.get_running_loop().call_later(1.0, fail)
+
+    async def send_slash_confirm(self, chat_id: str, title: str, message: str, session_key: str, confirm_id: str,
+                                 metadata: Optional[dict[str, Any]] = None) -> SendResult:
+        """The gateway asks to confirm a destructive slash command. Only the phone's own reset is answered here (the
+        held bar was the confirmation): "once", through the adapter-facing ``tools.slash_confirm.resolve``, from its own
+        task as a button press would. Anything else falls back to the gateway's text prompt (spoken)."""
+        if self._reset_waiting is None or self._reset_waiting.done() or str(title or '').strip() != '/new':
+            return SendResult(success=False, error='Not supported')
         try:
-            sid = runner.session_store.peek_session_id(runner._session_key_for_source(source))
-            return str(sid)[:64] if sid else None
+            from tools import slash_confirm
         except Exception:
-            return None
+            return SendResult(success=False, error='Not supported')
+
+        async def press():
+            try:
+                banner = await slash_confirm.resolve(session_key, confirm_id, 'once')
+                log.info('ride: reset: /new confirmed by the held bar (%d chars of banner dropped)', len(banner or ''))
+            except Exception as e:
+                log.warning('ride: reset: confirming /new failed: %s', redact(repr(e))[:160])
+        task = asyncio.ensure_future(press())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return SendResult(success=True, message_id=f'ride-confirm-{uuid.uuid4().hex[:10]}')
 
     async def on_processing_start(self, event: MessageEvent) -> None:
         turn = self._event_turns.get(getattr(event, 'message_id', None) or '')
@@ -448,18 +365,16 @@ class RideAdapter(BasePlatformAdapter):
             self.core.turn_done(turn, ok=outcome == ProcessingOutcome.SUCCESS)
 
     # ------------------------------------------------------------ outbound: replies -> phone audio
-    @inspect.markcoroutinefunction
-    def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
-             metadata: Optional[dict[str, Any]] = None):
-        """Awaitable like the base class's ``async def send``, but a plain method: AUD-R3-04 decides here, while
-        the caller is still on the stack, whether this is the gateway's background review."""
-        return self._send(chat_id, content, reply_to, metadata, _notice_kind(metadata, content, _from_review_producer()))
-
-    async def _send(self, chat_id: str, content: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]],
-                    notice: Optional[str]) -> SendResult:
+    async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
+                   metadata: Optional[dict[str, Any]] = None) -> SendResult:
         core = self.core
         if core is None:
             return SendResult(success=False, error='ride platform not connected', retryable=True)
+        if reply_to and reply_to in self._reset_ids:
+            # A reply to the phone's own /new: the gateway's reset banner (or its error text). Never spoken.
+            self._reset_reply(reply_to, content)
+            return SendResult(success=True, message_id=f'ride-reset-{uuid.uuid4().hex[:10]}')
+        notice = _notice_kind(metadata, content)
         if notice:
             core.internal_notice(notice, content)
             return SendResult(success=True, message_id=f'ride-review-{uuid.uuid4().hex[:10]}')
@@ -661,8 +576,26 @@ def _on_post_api_request(**kwargs) -> None:
                  {k: usage.get(k) for k in ('input_tokens', 'output_tokens', 'cache_read_tokens')}, _turn_id(kwargs))
 
 
+def _on_session_reset(**kwargs) -> None:
+    """The gateway's /new finished (public plugin hook, called off the loop). A Ride reset: every ride adapter with a
+    phone reset waiting is told on its own loop; one that is not waiting ignores it."""
+    if _platform(kwargs) != PLATFORM:
+        return
+    old, new = kwargs.get('old_session_id'), kwargs.get('new_session_id') or kwargs.get('session_id')
+    for a in list(_ADAPTERS):
+        core = getattr(a, 'core', None)
+        loop = getattr(core, 'loop', None) if core is not None else None
+        if getattr(a, '_reset_waiting', None) is None or loop is None or loop.is_closed():
+            continue
+        try:
+            loop.call_soon_threadsafe(a._reset_reported, old, new)
+        except RuntimeError:
+            pass
+
+
 HOOKS = (('pre_llm_call', _on_pre_llm_call), ('pre_tool_call', _on_pre_tool_call),
-         ('post_tool_call', _on_post_tool_call), ('post_api_request', _on_post_api_request))
+         ('post_tool_call', _on_post_tool_call), ('post_api_request', _on_post_api_request),
+         ('on_session_reset', _on_session_reset))
 
 
 # ---------------------------------------------------------------- registration
