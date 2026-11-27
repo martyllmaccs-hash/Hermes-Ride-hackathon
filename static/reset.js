@@ -9,7 +9,7 @@
 //           do nothing until rearm() (the page calls it when the server says the reset failed).
 // No timer runs while nothing is held or revealed; no animation frame ever (the fill is a CSS transition).
 'use strict';
-const RIDE_RESET_DEFAULTS = {hold_ms: 3000, reload_ms: 5000, hide_ms: 10000, reveal_px: 40, slop_px: 24};
+const RIDE_RESET_DEFAULTS = {hold_ms: 3000, reload_ms: 5000, busy_ms: 65000, hide_ms: 10000, reveal_px: 40, slop_px: 24};
 
 function RideReset(opts, io) {
   const o = Object.assign({}, RIDE_RESET_DEFAULTS, opts || {});

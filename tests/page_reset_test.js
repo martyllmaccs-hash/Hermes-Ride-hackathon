@@ -212,5 +212,29 @@ const inside = (P, id, anc) => { for (let n = P.els[id]; n; n = n.parentElement)
     P.down(1, 200, 500, P.body); P.move(1, 200, 520, P.body); P.up(1, 200, 520, P.body);
     eq('12 a short drag (< 40 px) leaves it open', P.els.rpanel.hidden, false);
   }
+  {   // 13. {t:'resetting'}: the server took the reset (the Ride Summary card can make it 5-20 s): the page waits for the
+      //     result up to busy_ms instead of reloading after reload_ms; reset_done still reloads at once
+    const P = await start({RIDE_RESET_WAIT: {hold_ms: 100, reload_ms: 300, busy_ms: 900}});
+    eq('13 default busy_ms 65 s (past the server limit of 60 s)', P.run('RIDE_RESET_DEFAULTS.busy_ms'), 65000);
+    P.reveal();
+    P.down(1, 200, 800, P.els.resetbar); await tick(150); P.up(1, 200, 800, P.els.resetbar);
+    P.msg(P.pages()[0], {t: 'resetting', epoch: 'E1'});
+    await tick(500);
+    eq('13 accepted: no reload at reload_ms', P.reloads.length, 0);
+    P.msg(P.pages()[0], {t: 'reset_done', epoch: 'E1'});
+    eq('13 reset_done reloads at once', P.reloads.length, 1);
+    const Q = await start({RIDE_RESET_WAIT: {hold_ms: 100, reload_ms: 300, busy_ms: 900}});
+    Q.reveal();
+    Q.down(1, 200, 800, Q.els.resetbar); await tick(150); Q.up(1, 200, 800, Q.els.resetbar);
+    Q.msg(Q.pages()[0], {t: 'resetting', epoch: 'E0'});
+    await tick(400);
+    eq('13 an old epoch\'s resetting changes nothing: reload at reload_ms', Q.reloads.length, 1);
+    const S = await start({RIDE_RESET_WAIT: {hold_ms: 100, reload_ms: 300, busy_ms: 900}});
+    S.reveal();
+    S.down(1, 200, 800, S.els.resetbar); await tick(150); S.up(1, 200, 800, S.els.resetbar);
+    S.msg(S.pages()[0], {t: 'resetting', epoch: 'E1'});
+    await tick(1000);
+    eq('13 no result at all: still reloads after busy_ms', S.reloads.length, 1);
+  }
   T.done();
 })().catch(e => T.crash(e));

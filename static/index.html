@@ -325,6 +325,7 @@ function connect() {
     else if (m.t === 'heard') gate.heard();          // R3-5, server route: Scribe hears speech, keep the window open
     else if (m.t === 'stt') { if (m.epoch === linkEpoch) onServerStt(m); }   // AUD-R3-06, server route
     else if (m.t === 'state') { if (m.s === 'thinking') gate.setBusy(true); else if (m.s === 'listening') gate.setBusy(false); }
+    else if (m.t === 'resetting') { if (resetSent && m.epoch === linkEpoch) resetAccepted(); }      // WP6
     else if (m.t === 'reset_done') { if (resetSent && m.epoch === linkEpoch) reloadPage(); }        // WP6
     else if (m.t === 'reset_failed') { if (resetSent && m.epoch === linkEpoch) resetFailed(m.step); }
   };
@@ -753,7 +754,9 @@ const dbl = RideDoubleTap({}, tapWake);
 // ---- WP6 (D5, P6): reset (reset.js). Drag up from the grabber, hold the red bar 3 s: {t:'reset', epoch} once and a
 // short cue; the server interrupts the turn, starts a new conversation (the gateway's /new) and resets its own state,
 // then {t:'reset_done'} reloads the page (or 5 s pass without an answer: reload anyway; with the link down there is
-// nothing to send and the reload is the reset). {t:'reset_failed'}: said on screen with its own cue, no reload, the bar
+// nothing to send and the reload is the reset). {t:'resetting'} (the server took the reset; with the Ride Summary card
+// it can take 5-20 s) stretches that fallback to busy_ms (65 s, past the server's own 60 s limit), so a slow but
+// healthy reset is not cut short and its result is still heard. {t:'reset_failed'}: said on screen with its own cue, no reload, the bar
 // can be held again. After the reload iOS needs the two setup taps again; the setup screen says so (sessionStorage).
 const RWAIT = Object.assign({}, RIDE_RESET_DEFAULTS, window.RIDE_RESET_WAIT || {});
 let resetSent = false, resetT = null, reloading = false;
@@ -776,6 +779,11 @@ function resetNow() {
   diag('resetting: the page reloads, then tap the orb again');
   if (wsOpen && linkEpoch) send({t: 'reset', epoch: linkEpoch});
   resetT = setTimeout(reloadPage, RWAIT.reload_ms);
+}
+function resetAccepted() {
+  if (!resetT || reloading) return;
+  clearTimeout(resetT);
+  resetT = setTimeout(reloadPage, RWAIT.busy_ms);
 }
 function reloadPage() {
   if (reloading) return;

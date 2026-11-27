@@ -11,10 +11,18 @@
   text are replies to the reset event and are dropped in `send()`. Keys come from `self._event_session_key(event)`.
   No more `runner._handle_reset_command`, `_session_key_for_source`, `_session_model_override` or
   `session_store.peek_session_id`; the reset log no longer has `override_left`.
-- **No write into another session**: the *Ride Summary?* card that was appended to the old session's transcript
-  (`runner.async_session_store.append_to_transcript`) is removed, with the `summary_prompt` /
-  `RIDE_SUMMARY_PROMPT` setting and its widget file. A ride summary is now asked for in chat; the
-  `ride_character` tool is unchanged.
+- **No write into another session**: the *Ride Summary?* card is no longer appended to the old session's
+  transcript (`runner.async_session_store.append_to_transcript`, gone). Instead, just before the `/new`, the adapter
+  sends the agent one ordinary inbound message through `handle_message` asking it to post a short *Ride summary
+  available?* yes/no card as its reply; the gateway stores that reply in the old session like any turn, so the card
+  is still the last thing there. The turn is never spoken (its replies, auto-TTS and streaming TTS are held back);
+  it is skipped for a session with no turns, and after 15 s it is cancelled and the reset goes on. It costs one short
+  model turn. `summary_prompt` / `RIDE_SUMMARY_PROMPT` (default on) switches it off. The Yes prompt and the
+  `ride_character` tool are unchanged.
+- **Reset wait on the phone**: the server now answers `{t:'resetting'}` as soon as it takes a reset, and the page
+  then waits up to 65 s (`busy_ms`) for `reset_done` / `reset_failed` instead of reloading after 5 s, so a reset
+  that is slow because of the card turn is not cut short. The server's own reset limit goes from 45 s to 60 s for
+  the same reason. With no answer at all it still reloads after 5 s.
 - **Background review from public metadata only**: the `TurnRunner._make_bg_review_callbacks` code-object
   inspection and the `sys._getframe` stack walk are gone. An interim send whose text starts with the 💾 glyph is the
   review (not spoken); any other review line is spoken until core tags review sends in their metadata.

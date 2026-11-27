@@ -128,7 +128,7 @@ DEFAULTS = {
     # WP6 reset: the gateway's /new may spend up to 30 s on agent cleanup; past this the phone hears it failed and the
     # lane is freed (the gateway step finishes in the background). Replies with no running turn this long after a
     # reset are the old conversation's stragglers: not spoken.
-    'reset_timeout_s': 45.0, 'reset_quiet_s': 5.0,
+    'reset_timeout_s': 60.0, 'reset_quiet_s': 5.0,     # 60: room for the Ride Summary card turn before the /new
     'trusted_proxy': False,           # trust X-Forwarded-For from a loopback peer (a local reverse proxy in front)
     # W9 prices (USD), https://elevenlabs.io/pricing/api read 2026-11-08; override per plan
     'price_stt_per_hour': 0.39, 'price_tts_per_1k_chars': 0.04,
@@ -1688,6 +1688,7 @@ class RideCore:
         self.resetting = cid
         self.reset_conns.add(cid)
         self._drop_for_reset()
+        self._spawn(self.send({'t': 'resetting'}, cid))   # the page waits for the result (busy_ms), not 5 s
         return self._spawn(self.run_reset(cid))
 
     def _drop_for_reset(self):

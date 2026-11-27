@@ -67,6 +67,10 @@ optional_env:
     description: "The wake word: hey hermes (default) or hey lana; unknown names fall back to hey hermes"
     prompt: "Wake word"
     password: false
+  - name: RIDE_SUMMARY_PROMPT
+    description: "At a reset, the agent first posts a short 'Ride summary available?' yes/no card as the old session's last reply (default true; one short model turn, never spoken). Yes asks that session's agent for the summary in chat"
+    prompt: "Ride summary card at reset"
+    password: false
   - name: RIDE_TRUSTED_PROXY
     description: "true when a local reverse proxy (tailscale serve) is in front: the key form's lockout counts the client from its X-Forwarded-For hop (default false: the header is ignored)"
     prompt: "Behind a local reverse proxy"

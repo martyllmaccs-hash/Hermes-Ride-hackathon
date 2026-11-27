@@ -158,7 +158,11 @@ class Registration(unittest.TestCase):
         self.assertIs(adapter.core_config({}, {})['trusted_proxy'], False)
         self.assertIs(adapter.core_config({'trusted_proxy': 'true'}, {})['trusted_proxy'], True)
         self.assertIs(adapter.core_config({'trusted_proxy': 'junk'}, {})['trusted_proxy'], False)
-        self.assertNotIn('summary_prompt', adapter.core_config({}, {}))   # the Ride Summary card is gone
+
+    def test_summary_prompt_setting(self):            # the Ride Summary card at a reset, default on
+        self.assertIs(adapter.core_config({}, {})['summary_prompt'], True)
+        self.assertIs(adapter.core_config({'summary_prompt': 'false'}, {})['summary_prompt'], False)
+        self.assertIs(adapter.core_config({'summary_prompt': 'off'}, {})['summary_prompt'], False)
 
     def test_cue_gain_setting(self):                  # fix round 3, R3-2
         self.assertEqual(adapter.core_config({}, {}).get('cue_gain'), 0.5)
@@ -606,6 +610,8 @@ class _Gateway:
         self.events, self.tasks, self.choices = [], set(), []
         self.fail = self.confirm = self.silent = False
         self.hook_platform = 'ride'
+        self.card = 'reply'                              # the agent's answer to the card request: reply/silent/fail
+        self.card_seen = []                              # (session the card turn ran in, quiet flags) per card turn
 
     async def handle_message(self, event):
         self.events.append(event)
@@ -616,6 +622,7 @@ class _Gateway:
     async def _run(self, event):
         import functools
         if event.text != '/new':
+            await self._card(event)
             return
         key = self.a._event_session_key(event)
 
@@ -646,6 +653,27 @@ class _Gateway:
         reply = await execute()
         if reply:
             await self.a.send(event.source.chat_id, reply, reply_to=event.message_id)
+
+
+    async def _card(self, event):
+        """The agent's turn for the Ride Summary card request: it answers with the card (a reply to the event, which
+        the real gateway also stores in the session), or never answers, or fails."""
+        from gateway.platforms.base import AudioFormat
+        from gateway.platforms.event import ProcessingOutcome
+        if not event.text.startswith('[Ride]'):
+            return
+        self.order.append('card')
+        key = self.a._event_session_key(event)
+        self.card_seen.append((self.ids.get(key), self.a.supports_streaming_tts('ride', AudioFormat()),
+                               self.a._should_auto_tts_for_chat('ride')))
+        if self.card == 'silent':
+            return
+        if self.card == 'reply':
+            card = event.text.split('-----\n', 1)[1].rsplit('\n-----', 1)[0]
+            await self.a.send(event.source.chat_id, card, reply_to=event.message_id)
+            await self.a.send(event.source.chat_id, card)          # an unanchored send in the card turn: quiet too
+        await self.a.on_processing_complete(event, ProcessingOutcome.SUCCESS if self.card == 'reply'
+                                            else ProcessingOutcome.FAILURE)
 
 
 @unittest.skipIf(adapter is None, SKIP or '')
@@ -729,6 +757,22 @@ class ResetLane(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(x['event'], x['ok'], x['old'], x['new']) for x in r], [('reset', True, 'S1', 'S2')])
         self.assertEqual(self.gw.ids['agent:main:ride:dm:ride'], 'S2')
 
+    def test_the_reset_waits_fit_inside_the_cores_limit(self):
+        worst = 5.0 + self.a._card_wait_s + 5.0 + self.a._reset_wait_s
+        self.assertGreaterEqual(self.a._reset_wait_s, 30.0)          # the gateway's /new cleanup can take 30 s
+        self.assertLess(worst, importlib.import_module('hermes_ride_pkg.ride_core').DEFAULTS['reset_timeout_s'])
+
+    async def test_the_page_hears_resetting_first(self):   # so it waits for the result instead of 5 s
+        ws, epoch = await self.page()
+        await ws.send_json({'t': 'reset', 'epoch': epoch})
+        seen = []
+        while not seen or seen[-1] not in ('reset_done', 'reset_failed'):
+            m = await ws.receive_json(timeout=5)
+            if m.get('t') in ('resetting', 'reset_done', 'reset_failed'):
+                seen.append(m['t'])
+                self.assertEqual(m['epoch'], epoch)
+        self.assertEqual(seen, ['resetting', 'reset_done'])
+
     async def test_the_gateways_confirm_for_this_reset_is_answered_once(self):
         self.gw.confirm = True                           # approvals.destructive_slash_confirm on (Hermes's default)
         m = await self.reset()
@@ -802,11 +846,83 @@ class ResetLane(unittest.IsolatedAsyncioTestCase):
         await self.a.send('ride', 'Fresh start. Where are we heading?', reply_to='ride-x-t1')
         self.assertEqual(self.said, ['Fresh start. Where are we heading?'])
 
+    # ---- the Ride Summary card: the agent's own reply in the old session, just before the /new (public path)
+    def prompt_logs(self):
+        return [r for r in read_jsonl(os.path.join(self._tmp.name, 'plugin-data', 'hermes-ride', 'logs', 'turns.jsonl'))
+                if r.get('event') == 'summary_prompt']
+
+    async def test_the_card_is_the_old_sessions_last_reply_before_new(self):
+        self.a.core.session_turns = 1                    # the rider talked in this session
+        m = await self.reset()
+        self.assertEqual(m['t'], 'reset_done')
+        self.assertEqual(self.order, ['interrupt', 'card', 'new', 'state', 'reset_done'])
+        self.assertEqual(self.gw.card_seen, [('S1', False, False)])   # ran in the OLD session, no Hermes TTS for it
+        req = self.gw.events[0]
+        self.assertEqual((req.source.chat_id, req.source.user_id, req.get_command()), ('ride', 'rider', None))
+        self.assertTrue(req.text.startswith('[Ride] The rider held the reset bar'))
+        self.assertIn('**Ride summary available.** Want it?', req.text)
+        widget = re.search(r'::preview\{file="([^"]+)"\}', req.text).group(1)
+        with open(widget, encoding='utf-8') as f:
+            page = f.read()
+        self.assertIn('data-hermes-send=', page)
+        self.assertIn('Yes, make the summary', page)
+        self.assertIn('No ride summary, thanks.', page)
+        self.assertEqual(self.gw.events[1].text, '/new')
+        self.assertEqual(self.said, [])                  # neither the card nor the banner is spoken
+        self.assertEqual([(x['ok'], x['rides']) for x in self.prompt_logs()], [(True, 0)])
+        self.assertEqual(self.a.core.session_turns, 0)   # the new session starts clean
+        self.assertFalse(self.a._quiet)
+        await self.a.send('ride', 'Fresh start.', reply_to='ride-x-t9')
+        self.assertEqual(self.said, ['Fresh start.'])    # quiet ends with the card turn
+
+    async def test_a_card_turn_that_never_ends_is_cancelled_and_the_reset_goes_on(self):
+        self.a.core.session_turns = 1
+        self.gw.card = 'silent'
+        self.a._card_wait_s = 0.3
+        m = await self.reset()
+        self.assertEqual(m['t'], 'reset_done')
+        self.assertEqual(self.order, ['interrupt', 'card', 'interrupt', 'new', 'state', 'reset_done'])
+        self.assertEqual([(x['ok'], x['why']) for x in self.prompt_logs()], [(False, 'timeout')])
+        self.assertIsNone(self.a._card_waiting)
+
+    async def test_a_failed_card_turn_never_blocks_the_reset(self):
+        self.a.core.session_turns = 1
+        self.gw.card = 'fail'
+        m = await self.reset()
+        self.assertEqual(m['t'], 'reset_done')
+        self.assertEqual(self.order, ['interrupt', 'card', 'new', 'state', 'reset_done'])
+        self.assertEqual([(x['ok'], x['why']) for x in self.prompt_logs()], [(False, 'turn_failed')])
+
+    async def test_no_card_for_a_session_without_turns_or_with_the_setting_off(self):
+        await self.reset()                               # session_turns 0: nothing to summarise
+        self.a.core.session_turns = 1
+        self.a._summary_prompt = False
+        await self.reset()
+        self.assertNotIn('card', self.order)
+        self.assertEqual(self.prompt_logs(), [])
+
+    def test_summary_yes_prompt_has_the_three_parts_and_no_names(self):
+        text = adapter.summary_yes_prompt(['/x/ride-1.jsonl'], '/x/poster.html')
+        self.assertIn(adapter.ride_character_tool_path(), text)
+        self.assertTrue(adapter.ride_character_tool_path().endswith(os.path.join('tools', 'ride_character.py')))
+        for part in ('1. **Ride character**', '2. **The ride**', '3. **Ideas / Fix / Maintain**'):
+            self.assertIn(part, text)
+        self.assertIn('--rides-dir', text)
+        self.assertIn('baseline', text.lower())
+        self.assertIn('nothing to any file', text)
+        self.assertNotIn('poster', text.lower())
+        self.assertNotIn('::preview', text)
+        self.assertNotIn('Mar' + 'tin', text)                                  # the public repo says "the rider"
+        self.assertIn('the rider', text)
+        none = adapter.summary_yes_prompt([], None)
+        self.assertIn('no telemetry', none.lower())
+        self.assertIn('parts 2 and 3', none)
+
     def test_no_private_runner_api_and_no_write_into_another_session(self):   # catalog review items 1 and 2
         with open(adapter.__file__, encoding='utf-8') as f:
             src = f.read()
         for gone in ('_handle_reset_command', '_session_key_for_source', '_session_model_override', 'peek_session_id',
-                     'append_to_transcript', 'async_session_store', 'session_store', 'summary_prompt'):
+                     'append_to_transcript', 'async_session_store', 'session_store', 'mirror_to_session'):
             self.assertNotIn(gone, src)
 
     async def test_the_gateway_still_has_what_the_reset_uses(self):   # the public surfaces P6 relies on

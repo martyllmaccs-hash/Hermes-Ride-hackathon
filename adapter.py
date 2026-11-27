@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import dataclasses
+import html
 import importlib.util
 import logging
 import mimetypes
@@ -152,6 +153,8 @@ def core_config(extra: dict, hermes_cfg: dict) -> dict:
         'orb_motion': orb_motion,     # P4: gain of the orb's motion physics on the phone (0 = off, 1, up to 2)
         'wake_word': rl.wake_word(get('wake_word', 'RIDE_WAKE_WORD', rl.DEFAULT_WAKE_WORD))['key'],   # Hermes-Ride
         'show_word': str(get('show_word', 'RIDE_SHOW_WORD', '')).strip().lower() in _TRUTHY,   # WP5: debug word
+        # at a reset, the agent first posts a short "Ride summary available?" yes/no card in the old session (default on)
+        'summary_prompt': str(get('summary_prompt', 'RIDE_SUMMARY_PROMPT', 'true')).strip().lower() in _TRUTHY,
         # a local reverse proxy (tailscale serve) is in front: the lockout counts its X-Forwarded-For client
         'trusted_proxy': str(get('trusted_proxy', 'RIDE_TRUSTED_PROXY', 'false')).strip().lower() in _TRUTHY,
         'price_stt_per_hour': max(0.0, num('price_stt_per_hour', 'RIDE_PRICE_STT_PER_HOUR', 0.39)),
@@ -165,6 +168,75 @@ def core_config(extra: dict, hermes_cfg: dict) -> dict:
     cfg['whistle_language'] = str(get('whistle_language', 'RIDE_WHISTLE_LANGUAGE', cfg['stt_language'] or 'en'))
     return cfg
 
+
+
+def ride_character_tool_path() -> str:
+    """The installed plugin's own tools/ride_character.py: the Yes prompt tells the agent to run this path."""
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tools', 'ride_character.py')
+
+
+def summary_yes_prompt(logs, poster_path=None) -> str:
+    """The prompt the card's Yes button sends into the old Ride session (the agent there has the ride's
+    conversation). No HTML poster any more: the agent answers in chat with the ride's character against the rider's
+    own baseline, the ride as a story, and Ideas / Fix / Maintain from this conversation (listed only)."""
+    tool = ride_character_tool_path()
+    if logs:
+        data = ("This session's ride log(s), 1 Hz JSON lines (t epoch ms, spd km/h, lon_g G with negative = "
+                "braking, lean deg, d_m m, acc m, cal, ev): " + ', '.join(logs) + '.')
+        char = ("Run this command first and use its JSON (label, why, vs, baseline_rides, caveats, features):\n"
+                f"    python3 {tool} " + ' '.join(logs) + " --rides-dir " + os.path.dirname(logs[0]) + " --json\n"
+                "Several logs given together are one ride; the baseline is the rider's other rides there.")
+    else:
+        data = 'There is no telemetry for this session.'
+        char = 'Skip the ride-character part: there is no ride log for this session.'
+    return ('Yes, make the Ride Summary for this ride. ' + data + '\n' + char + '\n'
+            'Then answer IN CHAT, in three parts, as plain text: no map, no stats table, no page to open:\n'
+            "1. **Ride character**: the label and what it means, in plain words against the rider's own baseline. "
+            'Keep the numbers in the background (no table); say the caveats the tool reports, and say plainly when '
+            'there is not enough history yet.\n'
+            '2. **The ride**: a short story of this ride from this conversation and the log (where it went, what was '
+            'talked about, memorable moments), a few sentences.\n'
+            "3. **Ideas / Fix / Maintain**: three short lists from this ride's conversation: new things to try, "
+            "bugs and problems raised, and things that work and must keep working. Every item quotes the rider's "
+            'own words or says when it was said, so it can be checked. List them only: write nothing to any file.\n'
+            'If there is no telemetry, do parts 2 and 3 only. Private to this session: the rider only.')
+
+
+def summary_widget_html(yes_prompt: str, no_prompt: str) -> str:
+    """P3: two big buttons for Hermes Desktop's inline preview; the frame supplies theme vars and font."""
+    y, n = html.escape(yes_prompt, quote=True), html.escape(no_prompt, quote=True)
+    return f"""<!doctype html><meta charset="utf-8">
+<style>
+.rs{{display:flex;gap:12px;padding:4px 0}}
+.rs button{{font:inherit;font-size:16px;font-weight:600;padding:12px 28px;border-radius:12px;cursor:pointer;
+  border:1px solid var(--border);background:var(--card);color:var(--foreground)}}
+.rs button.y{{background:var(--accent);color:var(--card);border-color:var(--accent)}}
+.rs button:disabled{{opacity:.4;cursor:default}}
+</style>
+<div class="rs">
+  <button class="y" data-hermes-send="{y}">Yes, make the summary</button>
+  <button data-hermes-send="{n}">No</button>
+</div>
+<script>
+document.querySelectorAll('.rs button').forEach(b => b.addEventListener('click', () =>
+  document.querySelectorAll('.rs button').forEach(x => x.disabled = true)));
+</script>
+"""
+
+
+def summary_card(widget_path: str, logs) -> str:
+    """The short card the agent posts as the old session's last reply at a reset: a question, the Yes / No widget for
+    Hermes Desktop, and the ride log paths so a typed "yes" works too. Nothing is summarised unless the rider says yes."""
+    return '\n'.join(['**Ride summary available.** Want it?', '', f'::preview{{file="{widget_path}"}}', '',
+                      'Or reply **yes** / **no**. Ride log: ' + (', '.join(f'`{p}`' for p in logs) if logs
+                                                                else 'none (no telemetry this session).')])
+
+
+def summary_card_request(card: str) -> str:
+    """The ordinary inbound message that asks the agent to post the card. Public path only: the card becomes the
+    agent's own reply, so the gateway stores it in the session like any turn (no write into a session from outside)."""
+    return ('[Ride] The rider held the reset bar: this ride session is closing now. Reply with exactly the message '
+            'between the two lines below, unchanged, and nothing else. Use no tools.\n-----\n' + card + '\n-----')
 
 
 class RideAdapter(BasePlatformAdapter):
@@ -184,7 +256,15 @@ class RideAdapter(BasePlatformAdapter):
         self._boot = uuid.uuid4().hex[:6]
         self._reset_ids: collections.deque = collections.deque(maxlen=8)   # message ids of the phone's own /new
         self._reset_waiting: Optional[asyncio.Future] = None   # set by the on_session_reset hook for the Ride lane
-        self._reset_wait_s = 40.0                  # inside the core's reset_timeout_s (45 s)
+        # /new may spend up to 30 s on agent cleanup. Worst case 5 (idle) + 15 (card) + 5 (idle) + 32 (/new) = 57 s,
+        # inside the core's reset_timeout_s (60 s), so the page never hears 'timeout' for a reset that then completes.
+        self._reset_wait_s = 32.0
+        self._card_ids: collections.deque = collections.deque(maxlen=8)    # message ids of the summary-card requests
+        self._card_waiting: Optional[asyncio.Future] = None   # set by on_processing_complete for the card turn
+        self._card_wait_s = 15.0
+        self._quiet = False                        # the card turn is running: nothing of it reaches the rider's ears
+        self._summary_prompt = True
+        self._summary_dir: Optional[str] = None
         self._bg_tasks: set = set()
         _ADAPTERS.add(self)
 
@@ -206,11 +286,13 @@ class RideAdapter(BasePlatformAdapter):
         hermes_cfg = _hermes_config()
         cfg = core_config(self._extra, hermes_cfg)
         self.engine = resolve_engine(self._engine_setting, hermes_cfg.get('tts') or {})
+        self._summary_prompt = cfg['summary_prompt']
         cfg['tts_engine'] = self.engine
         try:
             from plugins.plugin_storage import plugin_data_dir
             cfg['log_dir'] = str(plugin_data_dir(PLUGIN_NAME) / 'logs')
             cfg['ride_dir'] = str(plugin_data_dir(PLUGIN_NAME) / 'rides')
+            self._summary_dir = str(plugin_data_dir(PLUGIN_NAME) / 'summaries')   # the card's Yes / No widgets
         except Exception as e:
             log.warning('ride: no plugin data dir, turn log off: %s', e)
         self.server = RideServer(cfg, self._submit, _secret, key, reset=self._reset_lane)
@@ -275,7 +357,8 @@ class RideAdapter(BasePlatformAdapter):
         gateway asks to confirm this ``/new`` (``send_slash_confirm``), the adapter answers "once" for it. The banner and
         any error text, replies to this event, are dropped in ``send()``: nothing is spoken. Done when the gateway's
         ``on_session_reset`` hook reports the new session; a reply without that hook means ``/new`` failed. The core
-        resets its own state after this returns; the old session is never deleted here."""
+        resets its own state after this returns; the old session is never deleted here. Between the interrupt and the
+        ``/new`` the agent posts the Ride Summary card (``_post_summary_card``), so it is the old session's last reply."""
         cancel = getattr(self, 'cancel_session_processing', None)
         if getattr(self, 'gateway_runner', None) is None or not callable(cancel):
             log.warning('ride: reset: this gateway has no /new path or turn cancel for plugins')
@@ -293,6 +376,7 @@ class RideAdapter(BasePlatformAdapter):
             log.warning('ride: reset: interrupting the turn failed: %s', redact(repr(e))[:160])
             return {'ok': False, 'step': 'interrupt'}
         self._event_turns.clear()
+        await self._post_summary_card(source, cancel)
         loop = asyncio.get_running_loop()
         done = self._reset_waiting = loop.create_future()
         self._reset_ids.append(mid)
@@ -310,6 +394,63 @@ class RideAdapter(BasePlatformAdapter):
             if self._reset_waiting is done:
                 self._reset_waiting = None
         return {'ok': True, 'old': info.get('old'), 'new': info.get('new')}
+
+    # ------------------------------------------------------------ the Ride Summary card at a reset (public path)
+    async def _post_summary_card(self, source, cancel) -> None:
+        """Before the ``/new``: ask the agent, through an ordinary inbound message (``handle_message``), to post the
+        short *Ride summary available?* card as its reply. The gateway stores that reply in the old session like any
+        turn, so the card is the last thing there when the rider reviews it later; nothing is written into a session
+        from outside. The turn is never spoken (``_quiet``, and replies to it are dropped in ``send()``). Skipped with
+        ``summary_prompt`` off or a session with no turns; best effort: after ``_card_wait_s`` the turn is cancelled
+        and the reset goes on."""
+        core = self.core
+        if not self._summary_prompt or core is None or not core.session_turns or not self._summary_dir:
+            return
+        rides = list(core.session_rides)
+        logs = [p for p in (core.ridelog.path(r) for r in rides) if p and os.path.isfile(p)] or \
+               [p for p in (core.ridelog.path(r) for r in rides) if p]
+        self._seq += 1
+        mid = f'ride-{self._boot}-card{self._seq}'
+        ok, why = False, ''
+        try:
+            os.makedirs(self._summary_dir, exist_ok=True)
+            widget = os.path.join(self._summary_dir, f'card-{self._boot}-{self._seq}.html')
+            with open(widget, 'w', encoding='utf-8') as f:
+                f.write(summary_widget_html(summary_yes_prompt(logs), 'No ride summary, thanks.'))
+            src = self.build_source(chat_id=source.chat_id, chat_name='Ride', chat_type='dm', user_id=self.user_id,
+                                    user_name=source.user_name, message_id=mid)
+            event = MessageEvent(text=summary_card_request(summary_card(widget, logs)), message_type=MessageType.TEXT,
+                                 source=src, message_id=mid, user_id=self.user_id, user_name=src.user_name,
+                                 reply_expected=True)
+        except Exception as e:
+            log.warning('ride: reset: Ride Summary card not prepared: %s', redact(repr(e))[:160])
+            core.turns.write({'event': 'summary_prompt', 'at': rl.now(), 'ok': False, 'why': 'prepare',
+                              'rides': len(rides)})
+            return
+        done = self._card_waiting = asyncio.get_running_loop().create_future()
+        self._card_ids.append(mid)
+        self._quiet = True
+        try:
+            await self._wait_session_idle(event)
+            await self.handle_message(event)
+            ok = bool(await asyncio.wait_for(asyncio.shield(done), self._card_wait_s))
+            why = '' if ok else 'turn_failed'
+        except asyncio.TimeoutError:
+            why = 'timeout'
+            log.warning('ride: reset: the Ride Summary card turn took over %.0f s; cancelled', self._card_wait_s)
+            try:
+                await cancel(self._event_session_key(event), release_guard=True, discard_pending=True)
+            except Exception as e:
+                log.warning('ride: reset: cancelling the card turn failed: %s', redact(repr(e))[:160])
+        except Exception as e:
+            why = 'error'
+            log.warning('ride: reset: Ride Summary card failed: %s', redact(repr(e))[:160])
+        finally:
+            self._quiet = False
+            if self._card_waiting is done:
+                self._card_waiting = None
+        core.turns.write({'event': 'summary_prompt', 'at': rl.now(), 'ok': ok, **({'why': why} if why else {}),
+                          'rides': len(rides)})
 
     def _reset_reported(self, old_sid, new_sid) -> None:
         """On the loop: the gateway's on_session_reset hook for the Ride lane (the phone's /new went through)."""
@@ -360,7 +501,11 @@ class RideAdapter(BasePlatformAdapter):
             turn.rec.setdefault('agent_start', rl.now())
 
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
-        turn = self._event_turns.pop(getattr(event, 'message_id', None) or '', None)
+        mid = getattr(event, 'message_id', None) or ''
+        card = self._card_waiting
+        if mid in self._card_ids and card is not None and not card.done():
+            card.set_result(outcome == ProcessingOutcome.SUCCESS)
+        turn = self._event_turns.pop(mid, None)
         if turn is not None and self.core is not None:
             self.core.turn_done(turn, ok=outcome == ProcessingOutcome.SUCCESS)
 
@@ -370,6 +515,10 @@ class RideAdapter(BasePlatformAdapter):
         core = self.core
         if core is None:
             return SendResult(success=False, error='ride platform not connected', retryable=True)
+        if self._quiet or (reply_to and reply_to in self._card_ids):
+            # The Ride Summary card turn at a reset: stored in the old session by the gateway, never spoken.
+            log.info('ride: reset: Ride Summary card reply kept off the phone (%d chars)', len(content or ''))
+            return SendResult(success=True, message_id=f'ride-card-{uuid.uuid4().hex[:10]}')
         if reply_to and reply_to in self._reset_ids:
             # A reply to the phone's own /new: the gateway's reset banner (or its error text). Never spoken.
             self._reset_reply(reply_to, content)
@@ -401,6 +550,8 @@ class RideAdapter(BasePlatformAdapter):
                          reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None,
                          **kwargs) -> SendResult:
         """Whole-file audio from Hermes (auto-TTS fallback, a voice reply, the TTS tool) -> one segment."""
+        if self._quiet:                           # the Ride Summary card turn at a reset is never spoken
+            return SendResult(success=True, message_id=f'ride-card-{uuid.uuid4().hex[:10]}')
         core = self.core
         if core is None:
             return SendResult(success=False, error='ride platform not connected', retryable=True)
@@ -420,12 +571,12 @@ class RideAdapter(BasePlatformAdapter):
     def _should_auto_tts_for_chat(self, chat_id: str) -> bool:
         """Ride is voice-only: Hermes speaks every reply when it owns TTS (engine hermes), never otherwise
         (engine direct speaks the text itself; a second synthesis would double the audio)."""
-        return self.engine == 'hermes' and str(chat_id) == self.chat_id
+        return self.engine == 'hermes' and str(chat_id) == self.chat_id and not self._quiet
 
     # Streaming TTS contract (#60671): PCM from Hermes's TTS provider while the model is still generating ----
     def supports_streaming_tts(self, chat_id: str, audio_format: AudioFormat) -> bool:
         return (self.engine == 'hermes' and str(chat_id) == self.chat_id and self.core is not None
-                and int(getattr(audio_format, 'sample_width', 2)) == 2)
+                and not self._quiet and int(getattr(audio_format, 'sample_width', 2)) == 2)
 
     async def begin_streaming_tts(self, chat_id: str, audio_format: AudioFormat,
                                   metadata: Optional[dict[str, Any]] = None) -> Optional[StreamingTTSHandle]:
