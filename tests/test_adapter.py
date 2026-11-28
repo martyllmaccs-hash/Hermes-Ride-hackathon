@@ -175,11 +175,22 @@ class Registration(unittest.TestCase):
         self.assertEqual(cc({}), -38.0)
         self.assertEqual(cc({'mic_base_db': '-42'}), -42.0)
         self.assertEqual(cc({'mic_base_db': -90}), -70.0)
-        self.assertEqual(cc({'mic_base_db': 0}), -20.0)
+        self.assertEqual(cc({'mic_base_db': 0}), -5.0)
         self.assertEqual(cc({'mic_base_db': 'junk'}), -38.0)
         self.assertEqual(cc({'mic_base_db': 'nan'}), -38.0)
         with mock.patch.dict(os.environ, {'RIDE_MIC_BASE_DB': '-33'}):
             self.assertEqual(cc({}), -33.0)
+
+    def test_wake_threshold_setting(self):           # R6: the wake word's sensitivity (lower = wakes more easily)
+        cc = lambda e: adapter.core_config(e, {}).get('wake_threshold')
+        self.assertEqual(cc({}), 0.25)
+        self.assertEqual(cc({'wake_threshold': '0.2'}), 0.2)
+        self.assertEqual(cc({'wake_threshold': 0}), 0.05)
+        self.assertEqual(cc({'wake_threshold': 3}), 0.9)
+        self.assertEqual(cc({'wake_threshold': 'junk'}), 0.25)
+        self.assertEqual(cc({'wake_threshold': 'nan'}), 0.25)
+        with mock.patch.dict(os.environ, {'RIDE_WAKE_THRESHOLD': '0.3'}):
+            self.assertEqual(cc({}), 0.3)
 
     def test_tone_first_setting(self):                # WP2, P3: the doo-doo lead-in after 'thinking'
         self.assertEqual(adapter.core_config({}, {}).get('tone_first_s'), 1.2)
@@ -947,6 +958,132 @@ class ResetLane(unittest.IsolatedAsyncioTestCase):
         from gateway.platforms.event import MessageEvent, MessageType
         ev = MessageEvent(text='/new', message_type=MessageType.TEXT, source=source, message_id='ride-b-reset1')
         self.assertEqual(_reply_anchor_for_event(ev), 'ride-b-reset1')   # the banner is a reply to this event
+
+
+@unittest.skipIf(adapter is None, SKIP or '')
+class R5EchoSetting(unittest.TestCase):
+    """R5: the empty-clip rule needs the gateway's transcript echo; read the same keys the gateway does."""
+
+    def test_echo_setting(self):
+        on = adapter.stt_echo_on
+        self.assertTrue(on({}))
+        self.assertFalse(on({'stt_echo_transcripts': False}))
+        self.assertFalse(on({'stt': {'echo_transcripts': 'off'}}))
+        self.assertTrue(on({'stt_echo_transcripts': True, 'stt': {'echo_transcripts': False}}))
+        self.assertFalse(adapter.core_config({}, {'stt_echo_transcripts': False})['echo_transcripts'])
+        self.assertTrue(adapter.core_config({}, {})['echo_transcripts'])
+
+
+class R4Settings(unittest.TestCase):
+    """Round 4, package 1: voice_mode and live_provider exist, with a default and a logged fallback."""
+
+    def test_defaults(self):
+        cfg = adapter.core_config({}, {})
+        self.assertEqual((cfg['voice_mode'], cfg['live_provider']), ('chained', 'elevenlabs'))
+
+    def test_known_values(self):
+        cfg = adapter.core_config({'voice_mode': ' LIVE ', 'live_provider': 'OpenAI'}, {})
+        self.assertEqual((cfg['voice_mode'], cfg['live_provider']), ('live', 'openai'))
+        with mock.patch.dict(os.environ, {'RIDE_VOICE_MODE': 'live', 'RIDE_LIVE_PROVIDER': 'openai'}):
+            cfg = adapter.core_config({}, {})
+            self.assertEqual((cfg['voice_mode'], cfg['live_provider']), ('live', 'openai'))
+
+    def test_unknown_values_fall_back_with_a_warning(self):
+        with self.assertLogs('hermes_ride', 'WARNING') as logs:
+            cfg = adapter.core_config({'voice_mode': 'duplex', 'live_provider': 'gemini'}, {})
+        self.assertEqual((cfg['voice_mode'], cfg['live_provider']), ('chained', 'elevenlabs'))
+        text = '\n'.join(logs.output)
+        self.assertIn('voice_mode', text)
+        self.assertIn('live_provider', text)
+
+    def test_stt_engine_hermes_passes_through(self):
+        self.assertEqual(adapter.core_config({'stt_engine': 'Hermes'}, {})['stt_engine'], 'hermes')
+
+    def test_elevenlabs_agent_id(self):
+        # R4-4: the ElevenLabs agent for live_provider elevenlabs (empty = live refused with 'config')
+        self.assertEqual(adapter.core_config({}, {})['elevenlabs_agent_id'], '')
+        self.assertEqual(adapter.core_config({'elevenlabs_agent_id': ' agent_abc '}, {})['elevenlabs_agent_id'],
+                         'agent_abc')
+        with mock.patch.dict(os.environ, {'RIDE_ELEVENLABS_AGENT_ID': 'agent_env'}):
+            self.assertEqual(adapter.core_config({}, {})['elevenlabs_agent_id'], 'agent_env')
+
+    def test_live_model_default_and_setting(self):
+        # R4-3: empty = ride_live.DEFAULT_OPENAI_MODEL (gpt-realtime)
+        self.assertEqual(adapter.core_config({}, {})['live_model'], '')
+        self.assertEqual(adapter.core_config({'live_model': 'gpt-realtime-2.1'}, {})['live_model'], 'gpt-realtime-2.1')
+        with mock.patch.dict(os.environ, {'RIDE_LIVE_MODEL': 'gpt-realtime-2'}):
+            self.assertEqual(adapter.core_config({}, {})['live_model'], 'gpt-realtime-2')
+
+
+@unittest.skipIf(adapter is None, SKIP or '')
+class HermesStt(unittest.IsolatedAsyncioTestCase):
+    """Round 4, package 1: a clip turn is an ordinary inbound VOICE MessageEvent (the Housemate shape), and the
+    gateway's transcript echo for it is logged, never spoken."""
+    engine = 'direct'
+    asyncTearDown = Lifecycle.asyncTearDown
+
+    async def asyncSetUp(self):
+        await Lifecycle.asyncSetUp(self)
+        self.cached = []
+
+        async def cache(data, ext='.ogg'):
+            path = os.path.join(self._tmp.name, f'clip{len(self.cached)}{ext}')
+            with open(path, 'wb') as f:
+                f.write(data)
+            self.cached.append(path)
+            return path
+        self.patches.append(mock.patch.object(adapter, 'cache_audio_from_bytes_async', cache))
+        self.patches[-1].start()
+
+    async def test_submit_with_audio_builds_a_voice_event_with_the_cached_wav_and_channel_context(self):
+        from gateway.platforms.event import MessageType
+        self.assertTrue(await self.a.connect())
+        import ride_logic as rl_
+        wav = rl_.pcm_to_wav(b'\x01\x00' * 1600)
+        turn = _Turn(3)
+        await self.a._submit(turn, '', {'audio': [wav], 'context': '[Ride voice mode: x. Sensors: none]',
+                                        'rider_text': '', 'sensors': None})
+        (ev,) = self.events
+        self.assertEqual(ev.message_type, MessageType.VOICE)
+        self.assertEqual(ev.text, '')
+        self.assertEqual(ev.media_urls, self.cached)
+        self.assertEqual(ev.media_types, ['audio/wav'])
+        self.assertEqual(ev.channel_context, '[Ride voice mode: x. Sensors: none]')
+        with open(self.cached[0], 'rb') as f:
+            self.assertEqual(f.read(), wav)
+        self.assertEqual(ev.metadata, {})
+        self.assertIs(self.a._event_turns[ev.message_id], turn)
+
+    async def test_the_transcript_echo_of_a_clip_turn_is_not_spoken(self):
+        self.assertTrue(await self.a.connect())
+        got, said = [], []
+        self.a.core.awaiting_transcript = lambda: True
+        self.a.core.hermes_transcript = lambda text: got.append(text)
+
+        async def reply_text(text, speak=True):
+            said.append(text)
+            return True
+        self.a.core.reply_text = reply_text
+        res = await self.a.send('ride', '\U0001f399️ "how fast am I going?"')
+        self.assertTrue(res.success)
+        self.assertEqual((got, said), (['how fast am I going?'], []))
+        self.a.core.awaiting_transcript = lambda: False      # not a clip turn: an ordinary reply, spoken
+        await self.a.send('ride', '\U0001f399️ "a quoted line"')
+        self.assertEqual(said, ['\U0001f399️ "a quoted line"'])
+
+    def test_the_public_surfaces_package_1_uses(self):
+        import inspect as _inspect
+        from gateway.platforms import base
+        from gateway.platforms.event import MessageEvent
+        self.assertTrue(_inspect.iscoroutinefunction(base.cache_audio_from_bytes_async))
+        fields = {f.name for f in __import__('dataclasses').fields(MessageEvent)}
+        self.assertTrue({'media_urls', 'media_types', 'channel_context'} <= fields)
+        with open(os.path.join(HERMES_ROOT, 'locales', 'en.yaml'), encoding='utf-8') as f:
+            en = f.read()
+        self.assertIn('transcript_echo_short: "\U0001f399️ \\"{text}\\""', en)
+        with open(os.path.join(HERMES_ROOT, 'gateway', 'run_inbound_transcription.py')) as f:
+            src = f.read()
+        self.assertIn('_echo_stt_transcripts(_echo_adapter', src)
 
 
 if __name__ == '__main__':

@@ -161,8 +161,11 @@ class TurnQueue:
     def __init__(self):
         self.items = []
 
-    def add(self, text, t_end_speech=None, t_final=None, epoch=None):
-        self.items.append({'text': text, 't_end_speech': t_end_speech, 't_final': t_final, 'epoch': epoch})
+    def add(self, text, t_end_speech=None, t_final=None, epoch=None, clip=None, audio_s=0.0, live=None):
+        """``clip``: R4-1, a WAV phrase for Hermes's own STT (stt_engine hermes; ``text`` is then empty).
+        ``live``: R4-3, the live model's tool-call id (the reply text goes back to it, nothing is spoken here)."""
+        self.items.append({'text': text, 't_end_speech': t_end_speech, 't_final': t_final, 'epoch': epoch,
+                           'clip': clip, 'audio_s': audio_s, 'live': live})
 
     def __len__(self):
         return len(self.items)
@@ -184,8 +187,11 @@ class TurnQueue:
             return None
         items, self.items = self.items, []
         return {
-            'text': ' '.join(i['text'] for i in items),
+            'text': ' '.join(i['text'] for i in items if i['text']),
             'parts': len(items),
+            'clips': [i['clip'] for i in items if i.get('clip') is not None],
+            'audio_s': round(sum(i.get('audio_s') or 0.0 for i in items), 2),
+            'live': [i['live'] for i in items if i.get('live')],
             # latency is measured from the LAST utterance (the one the rider is waiting on)
             't_end_speech': items[-1]['t_end_speech'],
             't_final': items[-1]['t_final'],
@@ -263,7 +269,7 @@ def describe_sensors(s, ages, max_age_s=10):
 
 
 def build_turn(rider_text, sensors, sensor_ages_s, max_age_s=10, interrupted=False, rider_name='the rider',
-               stale=False, since=None, ride_log=None):
+               stale=False, since=None, ride_log=None, trail_tool=None):
     """The text the agent gets for one turn: one context line (+ the since-last-turn block) + the rider's words."""
     ctx = f'Ride voice mode: {rider_name} is riding a motorcycle and hears your reply through the helmet.'
     if interrupted:
@@ -275,6 +281,9 @@ def build_turn(rider_text, sensors, sensor_ages_s, max_age_s=10, interrupted=Fal
         ctx += ' ' + since
     if ride_log:
         ctx += f' Full 1 Hz ride log (JSONL, read it with your tools only if asked about the route): {ride_log}'
+        if trail_tool:     # R4-2b: braking feedback only when asked, never volunteered during the ride
+            ctx += (f' Braking feedback (whole ride and corners) only when they ask for it: run python3 {trail_tool} '
+                    f'{ride_log} --json and say the notes_braking and notes_corners of its "braking" in plain words.')
     return f'[{ctx}]\n{rider_text}'
 
 
@@ -353,6 +362,22 @@ def wav_bytes(pcm, sample_rate=24000, channels=1, sample_width=2):
     header = struct.pack('<4sI4s4sIHHIIHH4sI', b'RIFF', 36 + len(pcm), b'WAVE', b'fmt ', 16, 1, channels,
                          sample_rate, byte_rate, channels * sample_width, sample_width * 8, b'data', len(pcm))
     return header + pcm
+
+
+def pcm_to_wav(pcm, sample_rate=16000):
+    """R4-1: the phone's gated PCM16 mono (16 kHz) as a WAV clip, for a phrase handed to Hermes's own STT."""
+    return wav_bytes(bytes(pcm), sample_rate, 1, 2)
+
+
+# R4-1: the gateway's transcript echo (locale key gateway.voice.transcript_echo_short, the same in every shipped locale:
+# '\U0001f399\ufe0f "{text}"'), sent through the adapter's send() right after it transcribed an inbound voice clip
+_ECHO = re.compile('^\\s*\U0001f399\ufe0f?\\s*"(.*)"\\s*$', re.S)
+
+
+def echo_transcript(content):
+    """The transcript inside the gateway's echo line, or None when ``content`` is not one."""
+    m = _ECHO.match(content or '')
+    return m.group(1).strip() if m else None
 
 
 class PcmSegmenter:

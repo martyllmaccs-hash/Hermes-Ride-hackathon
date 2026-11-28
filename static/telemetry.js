@@ -168,17 +168,90 @@ function RideTelemetry(opts) {
   return {onMotion, onGps, tick, minuteStats, calibration: () => cal};
 }
 
+// R4-2b: the whole ride sampled continuously at 30 Hz for trail braking (the set-up before the main braking, the
+// release into the lean, the drive out); no trigger, the analysis finds the corners and braking itself. The 1 Hz record
+// above is unchanged. Each sample is the mean of the native samples in its 1/30 s slot (Safari: ~60 Hz, so about two),
+// in the calibrated bike frame:
+//   [t_ms_offset, lon_g, lat_g, lean_deg, pitch_rate_dps, yaw_rate_dps]   (G to 0.001, degrees to 0.1)
+// A slot with no native sample is skipped (the offsets show the gap). lon/lat/lean/pitch need the forward axis: before
+// calibration settles they are null (counted in `uncal`; analysis skips them); yaw needs only `down`. Samples go out
+// in chunks of at most chunk_s: {kind:'hz30', t0, t, hz, motion_ms, uncal, s}; a chunk also closes idle_ms after the
+// motion stops (page in the background). About 20 bytes a sample, ~0.6 KB/s, ~2.2 MB per riding hour.
+const RIDE_HZ30_DEFAULTS = {hz: 30, chunk_s: 30, idle_ms: 1000};
+
+function rideHz30Sample(m, cal) {         // one (mean) motion sample -> [lon_g, lat_g, lean, pitch, yaw] or nulls
+  if (!cal || !cal.down || !m || !m.g) return [null, null, null, null, null];
+  const yaw = m.rot ? r1(V.dot(m.rot, cal.down)) : null;
+  if (!cal.forward || !cal.sign) return [null, null, null, null, yaw];
+  const up = V.mul(cal.down, -1), right = V.cross(cal.forward, up), gu = V.unit(m.g), la = m.la || [0, 0, 0];
+  return [r3(V.dot(la, cal.forward) / RIDE_G), r3(V.dot(la, right) / RIDE_G),
+          r1(Math.atan2(V.dot(gu, right), V.dot(gu, cal.down)) * DEG), m.rot ? r1(V.dot(m.rot, right)) : null, yaw];
+}
+
+function RideHz30(opts) {
+  const o = Object.assign({}, RIDE_HZ30_DEFAULTS, opts || {});
+  const slotMs = 1000 / o.hz, chunkMs = o.chunk_s * 1000;
+  let slot = null, acc = null, cal = null, cur = null, lastSample = null, done = [];
+  let lastT = null, gaps = [], ivals = [];
+  const median = a => { const s = a.slice().sort((x, y) => x - y); return s.length ? s[(s.length - 1) >> 1] : null; };
+  function motionMs() {                   // the native interval: DeviceMotionEvent.interval if given, else the spacing
+    const v = ivals.length ? median(ivals) : gaps.length ? gaps.reduce((a, b) => a + b, 0) / gaps.length : null;
+    return v == null ? null : r1(v);
+  }
+  function close() {
+    if (!cur || !cur.s.length) { cur = null; return; }
+    const t0 = cur.s[0].t;
+    done.push({kind: 'hz30', t0, t: cur.s[cur.s.length - 1].t, hz: o.hz, motion_ms: motionMs(),
+               uncal: cur.s.filter(r => r.v[0] === null).length, s: cur.s.map(r => [r.t - t0].concat(r.v))});
+    cur = null;
+  }
+  function flush() {
+    if (!acc || !acc.n) return;
+    const n = acc.n, m = {g: V.mul(acc.g, 1 / n), la: V.mul(acc.la, 1 / n), rot: acc.rn ? V.mul(acc.rot, 1 / acc.rn) : null};
+    const rec = {t: Math.round(slot * slotMs), v: rideHz30Sample(m, cal)};
+    if (cur && rec.t - cur.s[0].t >= chunkMs) close();
+    if (!cur) cur = {s: []};
+    cur.s.push(rec);
+    lastSample = rec.t;
+  }
+  function onMotion(m, t, c, intervalMs) { // m = {g, la, rot} as for RideTelemetry; t epoch ms; c = its calibration
+    if (!m || !m.g || !Number.isFinite(t)) return;
+    if (lastT !== null && t > lastT && t - lastT < 1000) { gaps.push(t - lastT); if (gaps.length > 120) gaps.shift(); }
+    lastT = t;
+    if (Number.isFinite(intervalMs) && intervalMs > 0) { ivals.push(intervalMs < 1 ? intervalMs * 1000 : intervalMs); if (ivals.length > 120) ivals.shift(); }
+    const k = Math.floor(t / slotMs);
+    if (slot !== null && k !== slot) flush();
+    if (k !== slot) { slot = k; acc = {n: 0, g: [0, 0, 0], la: [0, 0, 0], rot: [0, 0, 0], rn: 0}; }
+    cal = c || null;
+    acc.n++; acc.g = V.add(acc.g, m.g); acc.la = V.add(acc.la, m.la || [0, 0, 0]);
+    if (m.rot) { acc.rot = V.add(acc.rot, m.rot); acc.rn++; }
+  }
+  function tick(t) {                      // once a second: motion that stopped closes the open chunk
+    if (acc && acc.n && t - slot * slotMs >= slotMs + o.idle_ms) { flush(); acc = null; slot = null; }
+    if (cur && lastSample !== null && t - lastSample >= o.idle_ms) close();
+  }
+  return {onMotion, tick, take: () => done.splice(0), motionMs, open: () => !!cur};
+}
+
 // Unsent batches survive reconnects: the page keeps every record (IndexedDB) and re-sends what the server hasn't
 // acknowledged; the server is idempotent by t.
 function RideOutbox() {
   let q = [];
   return {
     add(rec) { q.push(rec); },
-    batch(max) { return q.slice(0, max || 600); },
+    batch(max, maxChunks) {              // R4-2b: a prefix; at most maxChunks hz30 chunks (a WebSocket frame is capped at 1 MB)
+      const out = [], cap = maxChunks == null ? Infinity : maxChunks;
+      let nc = 0;
+      for (const r of q) {
+        if (out.length >= (max || 600) || (r.kind === 'hz30' && ++nc > cap)) break;
+        out.push(r);
+      }
+      return out;
+    },
     ack(upto) { q = q.filter(r => r.t > upto); },
     size: () => q.length,
   };
 }
 if (typeof module === 'object' && module.exports) {
-  module.exports = {RideTelemetry, rideCalibrate, RideOutbox, rideHaversine, V};
+  module.exports = {RideTelemetry, rideCalibrate, RideOutbox, rideHaversine, V, RideHz30, RIDE_HZ30_DEFAULTS, rideHz30Sample};
 }

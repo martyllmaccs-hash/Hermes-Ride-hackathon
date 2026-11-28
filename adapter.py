@@ -29,7 +29,7 @@ from gateway.config import Platform
 from gateway.platform_registry import PlatformEntry
 from gateway.platforms._shared import coerce_port, extra_or_secret, get_scoped_secret
 from gateway.platforms.base import (AudioFormat, BasePlatformAdapter, ExecApprovalPrompt, SendResult,
-                                    StreamingTTSHandle)
+                                    StreamingTTSHandle, cache_audio_from_bytes_async)
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 
 from . import ride_logic as rl
@@ -98,6 +98,20 @@ def _whistle_defaults(hermes_cfg: dict):
     return py or 'python3', weights
 
 
+VOICE_MODES = ('chained', 'live')             # R4: chained = today's pipeline (and live's fallback)
+LIVE_PROVIDERS = ('elevenlabs', 'openai')     # R4: Gemini is for the next revision
+
+
+def _choice(value, known, key) -> str:
+    """A setting from a fixed list: lower-cased; anything else is the first (the default), with a warning."""
+    v = str(value if value is not None else '').strip().lower()
+    if v in known:
+        return v
+    if v:
+        log.warning('ride: %s %r is not known (%s): using %s', key, v[:40], ', '.join(known), known[0])
+    return known[0]
+
+
 def core_config(extra: dict, hermes_cfg: dict) -> dict:
     """Plugin settings: env (profile-scoped) -> ``platforms.ride.extra`` in config.yaml -> defaults; voice
     defaults follow Hermes's own ``tts.elevenlabs`` settings."""
@@ -114,6 +128,7 @@ def core_config(extra: dict, hermes_cfg: dict) -> dict:
 
     whisper_py, whisper_weights = _whistle_defaults(hermes_cfg)     # round 3 (B2): Whistle on this host
     mic_db = num('mic_base_db', 'RIDE_MIC_BASE_DB', -38.0)   # Fix E: the gate's loud threshold at standstill (dB)
+    wake_th = num('wake_threshold', 'RIDE_WAKE_THRESHOLD', 0.25)   # R6: the spotter's threshold (lower = easier)
     play_buf = num('play_buffer_ms', 'RIDE_PLAY_BUFFER_MS', 250)
     play_buf = int(max(0.0, min(1000.0, play_buf))) if play_buf == play_buf else 250   # NaN -> the default
     orb_motion = num('orb_motion', 'RIDE_ORB_MOTION', 1.0)   # P4: how much the orb moves with the bike
@@ -130,7 +145,13 @@ def core_config(extra: dict, hermes_cfg: dict) -> dict:
                      else 'phone',
         # round 3 (B2): which engine transcribes a finished phrase on the server route. Unknown names are read by
         # RideCore as scribe with a logged warning (adapter here: scribe unless it is exactly whistle).
+        # R4-1: hermes = the finished phrase goes to the gateway as a VOICE clip, transcribed by Hermes's own stt provider
         'stt_engine': str(get('stt_engine', 'RIDE_STT_ENGINE', 'scribe')).strip().lower() or 'scribe',
+        'voice_mode': _choice(get('voice_mode', 'RIDE_VOICE_MODE', 'chained'), VOICE_MODES, 'voice_mode'),
+        'live_provider': _choice(get('live_provider', 'RIDE_LIVE_PROVIDER', 'elevenlabs'), LIVE_PROVIDERS,
+                                 'live_provider'),
+        'live_model': str(get('live_model', 'RIDE_LIVE_MODEL', '')).strip()[:64],   # R4-3: '' = gpt-realtime
+        'elevenlabs_agent_id': str(get('elevenlabs_agent_id', 'RIDE_ELEVENLABS_AGENT_ID', '')).strip()[:64],   # R4-4
         'stt_fallback': 'none' if str(get('stt_fallback', 'RIDE_STT_FALLBACK', 'scribe')).strip().lower() == 'none'
                         else 'scribe',
         'whistle_python': str(get('whistle_python', 'RIDE_WHISTLE_PYTHON', whisper_py)) or 'python3',
@@ -141,7 +162,8 @@ def core_config(extra: dict, hermes_cfg: dict) -> dict:
         'whistle_timeout_s': max(1.0, min(120.0, num('whistle_timeout_s', 'RIDE_WHISTLE_TIMEOUT_S', 20.0))),
         'window_s': max(0.0, min(300.0, num('window_s', 'RIDE_WINDOW_S', 10))),
         'vad_hangover_ms': max(0, min(5000, int(num('vad_hangover_ms', 'RIDE_VAD_HANGOVER_MS', 2000)))),
-        'vad_base_db': max(-70.0, min(-20.0, mic_db if mic_db == mic_db else -38.0)),   # NaN -> the default
+        'vad_base_db': max(-70.0, min(-5.0, mic_db if mic_db == mic_db else -38.0)),   # NaN -> the default
+        'wake_threshold': round(max(0.05, min(0.9, wake_th if wake_th == wake_th else 0.25)), 3),
         'wake_engine': 'transcript' if str(get('wake_engine', 'RIDE_WAKE_ENGINE', 'sherpa')).strip().lower()
                        == 'transcript' else 'sherpa',
         'cue_dir': str(get('cue_dir', 'RIDE_CUE_DIR', '')) or None,
@@ -166,7 +188,21 @@ def core_config(extra: dict, hermes_cfg: dict) -> dict:
     if str(get('language', 'RIDE_LANGUAGE', 'en')).strip().lower() in ('', 'auto'):
         cfg['stt_language'] = ''
     cfg['whistle_language'] = str(get('whistle_language', 'RIDE_WHISTLE_LANGUAGE', cfg['stt_language'] or 'en'))
+    cfg['echo_transcripts'] = stt_echo_on(hermes_cfg)
     return cfg
+
+
+def stt_echo_on(hermes_cfg: dict) -> bool:
+    """R5: the gateway's transcript echo setting as the gateway reads it (``stt_echo_transcripts``, else
+    ``stt.echo_transcripts``; on by default). With it off Ride can not tell an empty clip from a good one."""
+    v = hermes_cfg.get('stt_echo_transcripts')
+    if v is None:
+        v = (hermes_cfg.get('stt') or {}).get('echo_transcripts') if isinstance(hermes_cfg.get('stt'), dict) else None
+    if v is None:
+        return True
+    if isinstance(v, str):
+        return v.strip().lower() not in ('0', 'false', 'no', 'off', '')
+    return bool(v)
 
 
 
@@ -182,7 +218,8 @@ def summary_yes_prompt(logs, poster_path=None) -> str:
     tool = ride_character_tool_path()
     if logs:
         data = ("This session's ride log(s), 1 Hz JSON lines (t epoch ms, spd km/h, lon_g G with negative = "
-                "braking, lean deg, d_m m, acc m, cal, ev): " + ', '.join(logs) + '.')
+                "braking, lean deg, d_m m, acc m, cal, ev): " + ', '.join(logs) + '. Next to each, a '
+                '.hz30.jsonl file may hold the whole ride sampled at 30 Hz (the tool reads it).')
         char = ("Run this command first and use its JSON (label, why, vs, baseline_rides, caveats, features):\n"
                 f"    python3 {tool} " + ' '.join(logs) + " --rides-dir " + os.path.dirname(logs[0]) + " --json\n"
                 "Several logs given together are one ride; the baseline is the rider's other rides there.")
@@ -193,7 +230,16 @@ def summary_yes_prompt(logs, poster_path=None) -> str:
             'Then answer IN CHAT, in three parts, as plain text: no map, no stats table, no page to open:\n'
             "1. **Ride character**: the label and what it means, in plain words against the rider's own baseline. "
             'Keep the numbers in the background (no table); say the caveats the tool reports, and say plainly when '
-            'there is not enough history yet.\n'
+            'there is not enough history yet. If the JSON has "braking" (not null), add a few plain sentences on the '
+            'braking from its notes_braking, notes_corners, vs_usual and worst events, as the shape of the braking '
+            "curve against the rider's own rides. First the whole ride, every stop and slow-down, straight or "
+            'leaned: whether they set up the brakes gently before the main braking (an abrupt initial application '
+            'is a grab) '
+            'and let them off gradually at the end (an abrupt release; at lean, a "pogo", it unsettles the bike '
+            'most). Then the corners (the trail braking): whether the braking eased as the lean built (the safer '
+            'pattern), how they picked up the throttle out of the corner, and any coast at lean. Hard braking, even '
+            'leaned in, and hard acceleration are never faults: abruptness is. Quote no raw numbers unless asked; if '
+            '"braking" is null, say in one line that it was not assessed for this ride.\n'
             '2. **The ride**: a short story of this ride from this conversation and the log (where it went, what was '
             'talked about, memorable moments), a few sentences.\n'
             "3. **Ideas / Fix / Maintain**: three short lists from this ride's conversation: new things to try, "
@@ -325,11 +371,22 @@ class RideAdapter(BasePlatformAdapter):
                                    user_name=str(self.server.cfg.get('rider_name') or 'rider'),
                                    message_id=event_id)
         mtype = MessageType.VOICE if self.engine == 'hermes' and not clarify else MessageType.TEXT
+        clips = list(meta.get('audio') or ())
+        media = {}
+        if clips:
+            # R4-1 (stt_engine hermes): the phrase is an ordinary inbound voice message, the shape the Housemate plugin
+            # uses: WAV clips in Hermes's audio cache (the public cache_audio_from_bytes_async), transcribed by the
+            # gateway with the user's own stt provider; the sensor line rides along as channel_context, not as text.
+            paths = [await cache_audio_from_bytes_async(c, '.wav') for c in clips]
+            mtype = MessageType.VOICE
+            media = {'media_urls': paths, 'media_types': ['audio/wav'] * len(paths)}
+            if meta.get('context'):
+                media['channel_context'] = str(meta['context'])
         # No ``metadata``: Hermes's native admission has a closed metadata contract and refuses any key it
         # doesn't know (``invalid_params (metadata)``, found in the live test). The rider's raw words and the
         # sensors stay in the plugin's own turn log.
         event = MessageEvent(text=text, message_type=mtype, source=source, message_id=event_id,
-                             user_id=self.user_id, user_name=source.user_name, reply_expected=True)
+                             user_id=self.user_id, user_name=source.user_name, reply_expected=True, **media)
         if not clarify:
             self._event_turns[event_id] = turn
             await self._wait_session_idle(event)
@@ -523,6 +580,13 @@ class RideAdapter(BasePlatformAdapter):
             # A reply to the phone's own /new: the gateway's reset banner (or its error text). Never spoken.
             self._reset_reply(reply_to, content)
             return SendResult(success=True, message_id=f'ride-reset-{uuid.uuid4().hex[:10]}')
+        if core.awaiting_transcript():
+            # R4-1: the gateway's echo of the transcript of the running clip turn (its public transcript echo,
+            # stt_echo_transcripts, on by default). Ride logs it and shows it; the rider already knows what they said.
+            heard = rl.echo_transcript(content)
+            if heard is not None:
+                core.hermes_transcript(heard)
+                return SendResult(success=True, message_id=f'ride-heard-{uuid.uuid4().hex[:10]}')
         notice = _notice_kind(metadata, content)
         if notice:
             core.internal_notice(notice, content)

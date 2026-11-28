@@ -32,8 +32,32 @@ The short version for the person on the bike. Install and settings: `README.md`.
 - To interrupt a reply, just talk: three or more words cut in. "Yeah, okay" does not.
 - **Double tap** anywhere on the screen to wake it without speaking. A double tap only wakes it: it never mutes,
   and while it is listening, thinking or speaking it does nothing.
+- If a phrase comes through as nothing (wind, a cough), Ride stays quiet instead of asking you to repeat it. Just
+  say it again.
 - It never approves an action by voice. If your agent needs an approval, give it from Hermes Desktop or the chat
   app.
+
+## Tuning it on the road
+Two things can be adjusted while you ride, by asking, with no restart:
+
+| Say | When | What changes |
+|---|---|---|
+| "VAD up" | it reacts to wind or engine noise | the mic needs a louder voice (one step, +3 dB) |
+| "VAD down" | it misses quiet words | the mic hears quieter sound |
+| "wake up" | it misses the wake word | the wake word triggers more easily |
+| "wake down" | it wakes when nobody said the wake word | the wake word needs a clearer match |
+
+Go one step at a time until it starts failing, then one step back. Each step is logged with its time, so after the
+ride you and your agent can see where the edge was. Ask "show the tuning" for the values in use and "reset the
+tuning" to go back to the settings.
+
+## Braking and corners
+With motion allowed, Ride records the whole ride at 30 times a second and can tell you about your braking: whether
+you squeeze the brake on gently or grab it, whether you let it off smoothly or snap it off (worst while leaned over),
+whether you trail the brake into the corner and how you drive out. It never comments during the ride on its own.
+Ask "how was my braking?", or answer **Yes** to the Ride Summary. Feedback compares you with your own earlier
+rides, not with a scale. The first minute of a ride and any moment the phone shifts in its mount give poor lean
+readings, so a stable mount matters.
 
 ## What the orb tells you
 | Orb | Meaning |
@@ -79,4 +103,5 @@ If the reset fails you hear two low notes. The conversation keeps working, and y
 | "I'm offline. I'll keep trying." | No signal or no server. It reconnects by itself when the link is back. |
 | "Speech recognition's out of quota. Switching to backup." | The speech-to-text plan is used up. Top it up, or ask your admin about the offline engine. |
 | "tap 1 again" on screen | Audio or mic did not start. Tap the orb again. |
-| It wakes when nobody said the wake word | Tell your admin. It is a bug, not a setting. |
+| It wakes when nobody said the wake word | Say "wake down" (see *Tuning it on the road*). If it keeps happening, tell your admin. |
+| It answers wind, or you hear many empty clips | Say "VAD up". |

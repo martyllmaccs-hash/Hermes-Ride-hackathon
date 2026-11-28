@@ -138,7 +138,8 @@ class Character(unittest.TestCase):
         self.assertGreaterEqual(out['vs']['brake_p95']['z'], 1.0)
         self.assertEqual(len(out['vs']['brake_p95']), 3)             # value, baseline, z
         self.assertTrue(out['why'])
-        self.assertEqual(out['caveats'], [])
+        # R4-2: a 1 Hz-only ride also says trail braking was not assessed (no 30 Hz data)
+        self.assertEqual([c for c in out['caveats'] if '30 Hz' not in c], [])
 
     def test_calm_against_a_calm_baseline(self):
         p = ride(os.path.join(self.tmp, 'now.jsonl'), 'calm', 600)
@@ -232,9 +233,14 @@ class RealRidesDir(unittest.TestCase):
             self.assertIn(out['label'], rc.LABELS)
             self.assertIsInstance(out['why'], list)
             self.assertIsInstance(out['caveats'], list)
+        files = [p for p in files if '.' not in os.path.basename(p)[:-6]]
         out = rc.ride_character(files[:1], d)
         self.assertIn(out['label'], rc.LABELS)
         self.assertLessEqual(out['baseline_rides'], 20)
+        if not os.path.exists(rc.hz30_path(files[0])):         # R4-2: an old 1 Hz-only ride: null, never a crash
+            self.assertIsNone(out['braking'])
+        for p in files:                                        # and the trail analysis reads every real log's 30 Hz data
+            rc.trail_braking(rc.read_hz30([p]), rc.read_records([p]))
 
 
 if __name__ == '__main__':

@@ -54,9 +54,11 @@ from urllib.parse import urlencode
 from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
 
 try:
+    from . import ride_live as rlive
     from . import ride_logic as rl
     from . import ride_telemetry as rt
 except ImportError:          # loaded as a top-level module (tests, tools)
+    import ride_live as rlive
     import ride_logic as rl
     import ride_telemetry as rt
 
@@ -81,6 +83,10 @@ COOKIE = 'rk'
 FALLBACK_REPLY = "Sorry, I couldn't get an answer just now."
 PROTOCOL = 2
 WHISTLE_CAP_S = 28              # a phrase is cut here (helper calls take at most 30 s of audio)
+# Engines that hear one finished phrase on the server route (the page is forced to stt_route server): Whistle on this
+# host (round 3) and Hermes's own STT provider, the phrase handed to the gateway as a VOICE clip (round 4, package 1)
+PHRASE_ENGINES = ('whistle', 'hermes')
+STT_ENGINES = ('scribe',) + PHRASE_ENGINES
 
 DEFAULTS = {
     'host': '127.0.0.1', 'port': 8790,
@@ -100,6 +106,10 @@ DEFAULTS = {
     'whistle_end_s': 0.9,            # silence after the VAD-off edge before the phrase is transcribed (0.3..3)
     'min_phrase_s': 0.0,             # Whistle: a clip shorter than this (whole clip, silence included) is dropped; 0 = off
     'whistle_timeout_s': 20.0,       # one phrase: past this the helper is killed and the phrase fails
+    # R4-1, stt_engine hermes: no text before the turn, so a barge-in is judged by length: a phrase of at least this
+    # much speech (VAD on to off, the hangover taken off; about three words) that began while the reply played
+    'hermes_barge_s': 1.0,
+    'echo_transcripts': True,    # R5: the gateway's stt_echo_transcripts (read by the adapter); off = Ride can't see an empty clip
     'stt_idle_close_s': 4.0,         # server route: close the Scribe session after this long without audio
     'stt_start_timeout_s': 8.0,      # server route: a Scribe socket without session_started by then is closed
     'token_min_interval_s': 5.0,
@@ -123,20 +133,30 @@ DEFAULTS = {
     'telemetry_batch_s': 30, 'summary_s': 60, 'wake_model_url': 'vendor/',
     # turn-taking (W6) and failure voice (W8)
     'eot_question_s': 1.2, 'eot_default_s': 1.8, 'eot_open_s': 3.5, 'eot_max_s': 8.0, 'hold_resume_s': 1.5,
-    'hold_max_s': 12.0, 'vad_trust_s': 1.5,
+    'hold_max_s': 12.0, 'vad_trust_s': 1.5, 'tune_poll_s': 1.0,
     'extended_after_s': 6.0, 'working_after_s': 25.0, 'finish_timeout_s': 300.0,
     # WP6 reset: the gateway's /new may spend up to 30 s on agent cleanup; past this the phone hears it failed and the
     # lane is freed (the gateway step finishes in the background). Replies with no running turn this long after a
     # reset are the old conversation's stragglers: not spoken.
     'reset_timeout_s': 60.0, 'reset_quiet_s': 5.0,     # 60: room for the Ride Summary card turn before the /new
     'trusted_proxy': False,           # trust X-Forwarded-For from a loopback peer (a local reverse proxy in front)
+    # R4-3/4 live voice: after a wake the phone opens a live session the server mints a credential for (ride_live.py)
+    'voice_mode': 'chained', 'live_provider': 'elevenlabs', 'live_model': '',
+    'openai_base_url': 'https://api.openai.com', 'openai_calls_url': rlive.OPENAI_CALLS_URL,
+    'eleven_api_base_url': 'https://api.elevenlabs.io', 'elevenlabs_agent_id': '',
+    'live_context_s': 10.0,           # at most one sensor context update per this many seconds while live
+    'live_tool_max_chars': 2000,      # an ask_hermes request longer than this is dropped
     # W9 prices (USD), https://elevenlabs.io/pricing/api read 2026-11-08; override per plan
     'price_stt_per_hour': 0.39, 'price_tts_per_1k_chars': 0.04,
 }
 
+# R6: live-tunable settings: tune.json key -> (cfg key, low, high). tools/ride_tune.py writes the file.
+TUNE_KEYS = {'mic_base_db': ('vad_base_db', -70.0, -5.0), 'wake_threshold': ('wake_threshold', 0.05, 0.9)}
+
 CUES = {'wake': ['cues/wake_a.m4a', 'cues/wake_b.m4a'], 'thinking': 'cues/thinking.m4a',
         'done': 'cues/done.m4a', 'mute': 'cues/mute.m4a', 'unmute': 'cues/unmute.m4a',   # WP4: mute toggle cues
         'reset': 'cues/reset.m4a', 'reset_failed': 'cues/reset_failed.m4a'}                 # WP6: the reset bar
+TRAIL_TOOL = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tools', 'ride_character.py')   # R4-2b
 CLIPS = {k: f'clips/{k}.m4a' for k in ('reconnecting', 'back', 'quota', 'working', 'offline', 'nomic')}
 
 # Round 3 (B1): {t:'mic'} evidence frames (a mic revive attempt on the page) are logged with these labels only
@@ -216,6 +236,9 @@ class Turn:
         self.summarized = False    # already counted in a ride summary while in flight
         self.summary_snap = None   # its usage at that summary; the rest is reconciled when it finishes (R8)
         self.hook_turn = None      # Hermes turn_id of this turn (pre_llm_call), for hook ownership (AUD-V2-13)
+        self.clips = 0             # R4-1: WAV clips handed to Hermes's STT (stt_engine hermes)
+        self.live = []             # R4-3: live tool-call ids this turn answers (its text is their result, unspoken)
+        self.transcripts = []      # R4-1: their transcripts, from the gateway's echo
         self.rec = {}
 
 
@@ -234,17 +257,23 @@ class RideCore:
         self.tts = tts or self.tts_elevenlabs
         self.queue = rl.TurnQueue()
         self.turns = TurnLog(self.cfg['log_dir'], self.cfg['log_max_bytes'], self.cfg['log_backups'])
+        self.tune_conf = {k: float(self.cfg[c]) for k, (c, _lo, _hi) in TUNE_KEYS.items()}   # R6: config values
+        # the speed ceiling keeps its distance from the standstill value (default 13 dB: -38 -> -25), also when the
+        # config sets a stricter base: a base above the ceiling would otherwise be cut down to it
+        self.tune_cap_conf = max(float(self.cfg['vad_cap_db']), float(self.cfg['vad_base_db']) + 13.0)
+        self.tune_mtime, self.tune_task = None, None
+        self.tune_apply()                          # a tune.json from before a restart still applies
         self.ws = None
         self.boot = secrets.token_hex(4)
         self.conn_no = 0
         self.conn = None
         self.route = self.cfg['stt_route']
         want = str(self.cfg.get('stt_engine') or 'scribe').strip().lower()
-        if want not in ('scribe', 'whistle'):
+        if want not in STT_ENGINES:
             log.warning('stt_engine %r is not known: using scribe', want)
             want = 'scribe'
         self.stt_engine, self.conn_stt = want, want      # configured, and per page (a failure may switch it)
-        self.route = 'server' if want == 'whistle' else self.cfg['stt_route']
+        self.route = 'server' if want in PHRASE_ENGINES else self.cfg['stt_route']
         self.whistle = whistle       # injected (tests) or built by _whistle_engine()
         self.whistle_err = ''
         self.wh = None               # the phrase being buffered: {'epoch', 'conn', 'pcm', 'speech', 'vad_on', 'vad_off'}
@@ -311,6 +340,9 @@ class RideCore:
         self.reset_conns = set()   # connections that already reset: a replayed message can't reset twice
         self.quiet_until = 0.0     # monotonic: until then a reply with no running turn is a straggler, not spoken
         self.mic_events = 0        # B1: {t:'mic'} events logged for the attached connection (cap MIC_EVENTS_MAX)
+        self.live_backoff = rl.SttBackoff()   # R4-3: credential failures back off 5, 15, 60, 300 s
+        self.live_open = None      # R4-3: connection id with a live session open (credential handed out)
+        self.live_ctx_at = 0.0
 
     # ------------------------------------------------------------ client link
     def epoch(self, cid):
@@ -320,7 +352,7 @@ class RideCore:
         """Settings the page needs (hello.cfg). No secrets."""
         c = self.cfg
         return {
-            'stt_route': 'server' if self.conn_stt == 'whistle' else c['stt_route'],
+            'stt_route': 'server' if self.conn_stt in PHRASE_ENGINES else c['stt_route'],
             'stt_engine': self.conn_stt, 'window_s': c['window_s'],
             'vad': {'base_db': c['vad_base_db'], 'k': c['vad_k_db'], 'cap_db': c['vad_cap_db'],
                     'hangover_ms': c['vad_hangover_ms'], 'preroll_ms': c['vad_preroll_ms'],
@@ -334,6 +366,7 @@ class RideCore:
             'orb_motion': c['orb_motion'],
             'play_buffer_ms': c['play_buffer_ms'],
             'telemetry_batch_s': c['telemetry_batch_s'], 'summary_s': c['summary_s'],
+            'voice_mode': c['voice_mode'], 'live_provider': c['live_provider'],     # R4-3/4
         }
 
     async def attach(self, ws):
@@ -350,10 +383,13 @@ class RideCore:
         if cid != self.conn_no:
             return None
         old, self.ws, self.conn = self.ws, ws, cid
+        if self.tune_dir() and float(self.cfg['tune_poll_s']) > 0 and (self.tune_task is None or self.tune_task.done()):
+            self.tune_task = self._spawn(self._tune_watch())
         self.conn_stt = self.stt_engine
-        self.route = 'server' if self.conn_stt == 'whistle' else self.cfg['stt_route']
+        self.route = 'server' if self.conn_stt in PHRASE_ENGINES else self.cfg['stt_route']
         self.caps, self.gate = {}, None
         self.mic_events = 0
+        self.live_open = None
         self._whistle_drop()
         self.gate_epoch += 1
         await self.stt_close()                   # each page gets its own Scribe stream
@@ -452,6 +488,8 @@ class RideCore:
         """Send a state frame when it changes. Explicit one-shot states (extended, ready, working, quota) are
         always sent; the base state (listening/thinking) is derived."""
         s = s or self.state()
+        if s == 'thinking' and self.active is not None and self.active.live:
+            s = 'listening'     # R4-3: the live model is talking meanwhile: no thinking cue or tone on the phone
         if s == 'thinking' and 'turn' not in extra:
             if self.active is None:
                 return          # queued, not started: the turn's own 'thinking' (with its id) follows at once
@@ -469,11 +507,21 @@ class RideCore:
         t = d.get('t')
         if t == 'sensors':
             self.sensors, self.sensors_at = d, time.monotonic()
+            if self.live_open is not None and self.live_open == (cid if cid is not None else self.conn) and \
+                    self.sensors_at - self.live_ctx_at >= float(self.cfg['live_context_s']):
+                self.live_ctx_at = self.sensors_at
+                self._spawn(self.send({'t': 'live_context', 'text': self._live_context()}, self.live_open))
         elif t == 'play':
             turn = self.audio_turn
             if turn and turn.id == d.get('turn') and d.get('seq') == 0:
                 turn.play_start = rl.now()
                 turn.played.set()
+        elif t == 'tuned':         # R6: the page applied a live tuning change (or could not rebuild the spotter)
+            rec = {'event': 'tuned', 'ok': d.get('ok') is True, 'at': rl.now()}
+            for k in ('vad_base_db', 'wake_threshold'):
+                v = d.get(k)
+                rec[k] = v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+            self.turns.write(rec)
         elif t == 'gate':          # AUD-V2-06: the server route needs the probe state for the wake handshake
             self.set_gate(str(d.get('s') or '')[:12])
         elif t == 'play_error':    # AUD-V2-04: the phone could not play this reply's audio (after one retry)
@@ -492,8 +540,8 @@ class RideCore:
             caps = d.get('caps') if isinstance(d.get('caps'), dict) else {}
             self.caps = {k: rl.known(v, ('sherpa', 'transcript') if k == 'wake' else ('phone', 'server'))
                          for k, v in caps.items() if k in ('wake', 'stt')}
-            if self.conn_stt == 'whistle':
-                self.route = 'server'          # whatever the page says: the audio comes here (round 3)
+            if self.conn_stt in PHRASE_ENGINES:
+                self.route = 'server'          # whatever the page says: the audio comes here (round 3, R4-1)
             elif d.get('v') == PROTOCOL and self.caps.get('stt') in ('phone', 'server'):
                 self.route = self.caps['stt']
             elif d.get('v') != PROTOCOL:
@@ -540,7 +588,19 @@ class RideCore:
             await self.on_vad(d.get('s') == 1, cid)
         elif t == 'telemetry':
             ride = str(d.get('ride') or '')
-            n, top = self.ridelog.append(ride, d.get('batch'))
+            batch = d.get('batch')
+            batch = batch if isinstance(batch, list) else []
+            # R4-2b: the 30 Hz chunks travel in the same batches; they go to the sibling .hz30.jsonl, never the 1 Hz log.
+            # Anything else with a 'kind' is not a 1 Hz record either: it is dropped with them (a bad chunk)
+            chunks = [b for b in batch if isinstance(b, dict) and 'kind' in b]
+            n, top = self.ridelog.append(ride, [r for r in batch if not (isinstance(r, dict) and 'kind' in r)])
+            if chunks:
+                nb, btop, bad = self.ridelog.append_hz30(ride, chunks)
+                if bad:
+                    self.turns.write({'event': 'dropped', 'reason': 'bad_hz30', 'n': bad, 'at': rl.now()})
+                    log.warning('telemetry: %d malformed or oversize 30 Hz chunk(s) dropped', bad)
+                if btop is not None and self.ridelog.path(ride):
+                    top = btop if top is None else max(top, btop)
             if top is not None:
                 self.ride_id = ride
                 self._note_ride(ride)
@@ -556,6 +616,15 @@ class RideCore:
         elif t == 'no_wake':       # transcript engine: speech without the wake word, dropped on the phone (no text)
             self.turns.write({'event': 'dropped', 'reason': 'no_wake', 'words': _number(d.get('words')),
                               'at': rl.now()})
+        elif t == 'live_start':    # R4-3/4: a wake in voice_mode live: mint the provider credential
+            await self.live_start(cid if cid is not None else self.conn)
+        elif t == 'live_tool':     # R4-3: the live model called ask_hermes
+            self.live_tool(d, cid if cid is not None else self.conn)
+        elif t == 'live_end':
+            if self.live_open == (cid if cid is not None else self.conn):
+                self.live_open = None
+            self.turns.write({'event': 'live_end', 'why': rl.known(d.get('why'), ('window', 'failed', 'muted', 'reset',
+                                                                                  'closed'), None), 'at': rl.now()})
         elif t == 'mic':           # round 3 (B1): evidence of one mic revive attempt on the page; fixed labels only
             if self.mic_events >= MIC_EVENTS_MAX:          # a broken page must not flood the log
                 return
@@ -646,7 +715,7 @@ class RideCore:
             return
         self.stt_last_audio = time.monotonic()
         self.stt_seen['audio_bytes'] += len(pcm)
-        if self.conn_stt == 'whistle':
+        if self.conn_stt in PHRASE_ENGINES:
             self._whistle_audio(pcm, cid)
             return
         sws = self.stt_ws
@@ -818,7 +887,7 @@ class RideCore:
 
     def _whistle_open(self, cid):
         """The buffer for the attached page in the current gate epoch (a new epoch or page starts a new one)."""
-        if self.conn_stt != 'whistle' or cid is None or cid != self.conn or self.gate == 'sleep':
+        if self.conn_stt not in PHRASE_ENGINES or cid is None or cid != self.conn or self.gate == 'sleep':
             return None
         wh = self.wh
         if wh is not None and (wh['epoch'] != self.gate_epoch or wh['conn'] != cid):
@@ -827,7 +896,9 @@ class RideCore:
         if wh is None:
             self.wh = wh = {'epoch': self.gate_epoch, 'conn': cid, 'pcm': bytearray(), 'speech': self.vad == 1,
                             'vad_on': self.vad_on_at if self.vad == 1 else None, 'vad_off': None,
-                            'first': (cid, self.gate_epoch) not in self.wh_first}
+                            'first': (cid, self.gate_epoch) not in self.wh_first,
+                            # R4-1: monotonic times for the speech length (barge-in on the hermes engine)
+                            'on_m': self.vad_on_at if self.vad == 1 else None, 'opened_m': time.monotonic()}
         return wh
 
     def _whistle_audio(self, pcm, cid):
@@ -861,6 +932,10 @@ class RideCore:
         self._spawn(self._whistle_say_ready(epoch))
 
     async def _whistle_say_ready(self, epoch):
+        if self.conn_stt == 'hermes':                # R4-1: nothing to start here; the gateway transcribes
+            if epoch == self.gate_epoch:
+                await self.send({'t': 'stt', 's': 'ready'}, self.conn)
+            return
         eng = self._whistle_engine()
         try:
             if eng is None:
@@ -908,6 +983,13 @@ class RideCore:
             return
         job = {'conn': wh['conn'], 'epoch': wh['epoch'], 'pcm': bytes(wh['pcm']), 'vad_on': wh['vad_on'],
                'vad_off': wh['vad_off'], 'cut': why}
+        if self.conn_stt == 'hermes':
+            start = wh.get('on_m') or wh.get('opened_m') or time.monotonic()
+            end = wh['vad_off'] if wh['vad_off'] is not None else time.monotonic()
+            job['speech_s'] = round(max(0.0, end - start - self.cfg['vad_hangover_ms'] / 1000.0), 2)
+            job['start_at'] = rl.now() - (time.monotonic() - start)      # epoch seconds, the play_start clock
+            self._spawn(self._hermes_phrase(job))
+            return
         self.wh_jobs.append(job)
         self._spawn(self._whistle_phrase(job))
 
@@ -1001,8 +1083,8 @@ class RideCore:
         either just switched on (< vad_trust_s: Scribe's first partial lags) or Scribe confirmed it with a partial in
         the last 2 s. An energy VAD stuck on road noise (live run 2) is therefore not "talking" for long: Scribe
         filters background audio and sends no partials for it."""
-        if self.conn_stt == 'whistle':
-            # Round 3 (B2): no partials. A phrase being transcribed is talking (the turn must not start before its
+        if self.conn_stt in PHRASE_ENGINES:
+            # Round 3 (B2): no partials (R4-1: none from Hermes's STT either). A phrase being transcribed is talking (the turn must not start before its
             # text); the phone's VAD is trusted while on for at most 15 s per run (then road noise, not speech).
             now = time.monotonic()
             if any(j.get('conn') == self.conn and j.get('epoch') == self.gate_epoch for j in self.wh_jobs):
@@ -1031,12 +1113,13 @@ class RideCore:
         elif not s and self.vad:
             self.vad_off_at = now
         self.vad = 1 if s else 0
-        if self.conn_stt == 'whistle':
+        if self.conn_stt in PHRASE_ENGINES:
             wh = self.wh
             if wh is not None and wh['epoch'] == self.gate_epoch and wh['conn'] == self.conn:
                 if s:
                     wh['speech'] = True
                     wh['vad_on'] = wh['vad_on'] or rl.now()
+                    wh['on_m'] = wh.get('on_m') or now
                 else:
                     # a buffer with no VAD-on edge of its own holds speech that began before the gate opened (the
                     # wake fired mid-utterance): its off edge ends the phrase all the same
@@ -1082,14 +1165,18 @@ class RideCore:
         started = (turn is not None and turn.play_start is not None and self.utt_start is not None
                    and self.utt_start >= turn.play_start - 0.2)
         if turn and rl.should_barge_in(text, True, self.cfg['barge_in_min_words'], started):
-            self.audio_turn = None
-            turn.cancelled = True
-            turn.barged = True
-            self.interrupted = True
-            await self.send({'t': 'stop', 'turn': turn.id}, turn.conn)
-            turn.finished.set()
-            self.turns.write({'event': 'barge_in', 'turn': turn.id, 'at': rl.now(), 'partial': text})
-            log.info('barge-in on turn %s', turn.id)
+            await self._barge(turn, partial=text)
+
+    async def _barge(self, turn, **rec):
+        """The rider talked over the reply: stop it on the phone and tell the next turn it was cut."""
+        self.audio_turn = None
+        turn.cancelled = True
+        turn.barged = True
+        self.interrupted = True
+        await self.send({'t': 'stop', 'turn': turn.id}, turn.conn)
+        turn.finished.set()
+        self.turns.write({'event': 'barge_in', 'turn': turn.id, 'at': rl.now(), **rec})
+        log.info('barge-in on turn %s', turn.id)
 
     async def on_final(self, text, t_final=None, conn=None, lang=None, stt_s=None, epoch=None):
         """A committed (final) transcript. Same entry point for Scribe (server route, with the session's gate
@@ -1140,16 +1227,174 @@ class RideCore:
             self.turns.write({'event': 'clarify_answer', 'turn': self.active.id, 'text': clean, 'at': t_final})
             await self.submit(self.active, clean, {'clarify_answer': True})
             return
+        await self._pend(clean, t_end, t_final, conn, lang)
+
+    async def _pend(self, clean, t_end, t_final, conn, lang=None, clip=None, audio_s=0.0):
+        """A finished utterance (text, or R4-1 a WAV clip for Hermes's STT) waits for the adaptive end of turn."""
         held = self.held_turn
         if held is not None and held.held is not None:      # the rider said more while his reply was held
-            await self.discard_stale(held, clean, 'kept_talking')
+            if clean or clip is None:
+                await self.discard_stale(held, clean, 'kept_talking')
+            else:                                           # R6: a clip of unknown words: the reply still plays
+                self.keep_reply(held, [{'text': '', 'clip': clip}])
         now = time.monotonic()
         silent_for = now - self.vad_off_at if (not self.vad and self.vad_off_at and
                                                self.vad_off_at >= (self.vad_on_at or 0)) else 0.0
         self.pending.append({'text': clean, 't_end': t_end, 't_final': t_final, 'conn': conn, 'lang': lang,
-                             'mono': now, 'speech_end': now - min(silent_for, 10.0)})
+                             'mono': now, 'speech_end': now - min(silent_for, 10.0), 'clip': clip,
+                             'audio_s': audio_s})
         if self.eot_task is None or self.eot_task.done():
             self.eot_task = asyncio.ensure_future(self._eot_loop())
+
+    # ------------------------------------------------------------ STT: Hermes's own provider (stt_engine=hermes)
+    async def _hermes_phrase(self, job):
+        """R4-1: one finished phrase for Hermes's STT. No text exists here: the wake probe can't be checked, a barge-in
+        is judged by the phrase's length, and the clip (WAV) joins the end-of-turn wait like a committed utterance.
+        The transcript comes back later from the gateway's echo (``hermes_transcript``)."""
+        audio_s = round(len(job['pcm']) / 32000, 2)
+        conn, t_final = job['conn'], rl.now()
+        if conn != self.conn or self.stale_stt(job['epoch']):
+            self.turns.write({'event': 'dropped', 'reason': 'stale_gate', 'engine': 'hermes', 'audio_s': audio_s,
+                              'at': t_final})
+            return
+        if self.gate == 'probe':                  # transcript wake engine: only text could open the gate
+            self.set_gate('sleep')
+            self.turns.write({'event': 'dropped', 'reason': 'no_wake_check', 'engine': 'hermes', 'audio_s': audio_s,
+                              'at': t_final})
+            await self.send({'t': 'wake_miss'}, conn)
+            return
+        if self.resetting is not None:
+            self.turns.write({'event': 'dropped', 'reason': 'resetting', 'engine': 'hermes', 'audio_s': audio_s,
+                              'at': t_final})
+            return
+        turn = self.audio_turn
+        if (turn is not None and turn.play_start is not None and job['start_at'] >= turn.play_start - 0.2
+                and job['speech_s'] >= float(self.cfg['hermes_barge_s'])):
+            await self._barge(turn, engine='hermes', speech_s=job['speech_s'])
+        wav = rl.pcm_to_wav(job['pcm'])
+        if self.passthrough and self.active is not None:   # the open clarify question takes this clip as its answer
+            self.passthrough = False
+            self.turns.write({'event': 'clarify_answer', 'turn': self.active.id, 'engine': 'hermes', 'at': t_final})
+            await self.submit(self.active, '', {'clarify_answer': True, 'audio': [wav]})
+            return
+        if job['vad_off'] is not None:
+            self.vad_off_at = max(self.vad_off_at or 0.0, job['vad_off'])
+        self.utt_start = None
+        t_end = t_final - (time.monotonic() - job['vad_off']) if job['vad_off'] is not None else t_final
+        await self._pend('', t_end, t_final, conn, clip=wav, audio_s=audio_s)
+
+    def live_active(self):
+        """R4-3: the running turn answers a live tool call (Hermes's own TTS must not speak it)."""
+        return bool(getattr(self.active, 'live', None))
+
+    def _live_context(self):
+        ages = rl.sensor_ages(self.sensors, self.sensors_at, time.monotonic())
+        return rl.describe_sensors(self.sensors, ages, self.cfg['sensor_max_age_s'])
+
+    async def live_start(self, cid):
+        """R4-3/4: mint the live credential for the attached page. Any failure backs off and is said once per
+        episode ({t:'live_failed', notice: true}: the page plays its status clip and stays chained for the window)."""
+        c, now = self.cfg, time.monotonic()
+        why, out = None, None
+        provider = c['live_provider'] if c['live_provider'] in ('openai', 'elevenlabs') else 'elevenlabs'
+        if c['voice_mode'] != 'live':
+            why = 'off'
+        elif cid is None or cid != self.conn:
+            return
+        elif self.live_backoff.wait_left(now) > 0:
+            await self.send({'t': 'live_failed', 'why': 'backoff', 'notice': False,
+                             'retry_in': round(self.live_backoff.wait_left(now), 1)}, cid)
+            return
+        else:
+            try:
+                if provider == 'openai':
+                    token, exp = await rlive.openai_client_secret(
+                        self.http, c['openai_base_url'], self.secret('OPENAI_API_KEY'),
+                        c['live_model'] or rlive.DEFAULT_OPENAI_MODEL, c['rider_name'], self._live_context())
+                    out = {'t': 'live', 'provider': 'openai', 'token': token, 'url': c['openai_calls_url'],
+                           'model': c['live_model'] or rlive.DEFAULT_OPENAI_MODEL, 'expires_at': exp,
+                           # the page re-sends these with each sensor context update (session.update)
+                           'instructions': rlive.openai_instructions(c['rider_name'])}
+                else:
+                    url = await rlive.elevenlabs_signed_url(self.http, c['eleven_api_base_url'],
+                                                            self.secret('ELEVENLABS_API_KEY'),
+                                                            c['elevenlabs_agent_id'])
+                    out = {'t': 'live', 'provider': 'elevenlabs', 'url': url,
+                           'context': self._live_context()}     # the page sends it as the first contextual_update
+            except rlive.LiveError as e:
+                why = e.why
+                log.warning('live: %s credential failed: %s', provider, redact(str(e))[:160])
+        if out is not None:
+            rl.remember_secret(out.get('token') or out.get('url'))       # never in a log line
+            self.live_backoff.ok()
+            self.live_open = cid
+            self.live_ctx_at = time.monotonic()
+            self.turns.write({'event': 'live', 'provider': provider, 'ok': True, 'at': rl.now()})
+            await self.send(out, cid)
+            return
+        if why in ('off', 'no_key', 'config'):
+            self.turns.write({'event': 'live', 'provider': provider, 'ok': False, 'why': why, 'at': rl.now()})
+            await self.send({'t': 'live_failed', 'why': why, 'notice': why != 'off', 'retry_in': 0}, cid)
+            return
+        delay, first = self.live_backoff.fail(now)
+        self.turns.write({'event': 'live', 'provider': provider, 'ok': False, 'why': why, 'backoff_s': delay,
+                          'at': rl.now()})
+        await self.send({'t': 'live_failed', 'why': why, 'notice': first, 'retry_in': delay}, cid)
+
+    def live_tool(self, d, cid):
+        """R4-3: {t:'live_tool', id, name:'ask_hermes', request}: one ordinary Ride turn (queued like any utterance:
+        one turn at a time, the sensor line, the same session), its reply text the tool result."""
+        call_id, request = str(d.get('id') or '')[:64], d.get('request')
+        ok = (cid is not None and cid == self.conn and self.live_open == cid and d.get('name') == 'ask_hermes'
+              and call_id and isinstance(request, str) and request.strip()
+              and len(request) <= int(self.cfg['live_tool_max_chars']) and self.resetting is None)
+        if not ok:
+            self.turns.write({'event': 'dropped', 'reason': 'bad_live_tool', 'at': rl.now(),
+                              'words': rl.count_words(request) if isinstance(request, str) else None})
+            return
+        t = rl.now()
+        self.queue.add(request.strip(), t, t, cid, live=call_id)
+        if self.worker is None or self.worker.done():
+            self.worker = asyncio.create_task(self._work())
+
+    def awaiting_transcript(self):
+        """R4-1: the running turn is a clip turn whose transcript echo has not arrived (and no reply has)."""
+        t = self.active
+        clips = getattr(t, 'clips', 0)
+        return bool(clips) and clips > len(t.transcripts) and not t.texts
+
+    def empty_clip(self, turn):
+        """R5 (no words, no reply): output for a clip turn that got no transcript echo at all means the gateway's STT
+        returned no words (it echoes only transcripts with words, then still runs the turn with its \"ask to resend\"
+        note). Marks the turn once (nothing spoken, no fallback line) and logs it. Needs the echo on."""
+        if turn is None or turn.kind != 'turn' or not getattr(turn, 'clips', 0) or turn.transcripts or turn.texts:
+            return False
+        if turn.rec.get('stale_combined'):           # R6: it carries a question from a discarded reply: answer it
+            return False
+        if not self.cfg.get('echo_transcripts', True):
+            return False
+        if not turn.rec.get('empty_transcript'):
+            turn.suppressed = True
+            turn.rec['empty_transcript'] = True
+            self.turns.write({'event': 'dropped', 'reason': 'empty_transcript', 'engine': 'hermes', 'turn': turn.id,
+                              'audio_s': turn.rec.get('audio_s'), 'at': rl.now()})
+        return True
+
+    def hermes_transcript(self, text):
+        """R4-1: the gateway transcribed the running clip turn (its echo reached the adapter's send()). Logged and
+        shown on the page as a final; never spoken. The wake word, carried in by the pre-roll, is stripped here only:
+        the agent's own message keeps it."""
+        t = self.active
+        if t is None or not t.clips:
+            return False
+        t.transcripts.append(text)
+        clean, _woke = rl.strip_wake(rl.whistle_text(text), self.wake['alts'])
+        t.rider_text = ' '.join(x for x in (t.rider_text, clean) if x)
+        t.rec['text'] = t.rider_text
+        self.turns.write({'event': 'stt', 'engine': 'hermes', 'audio_s': t.rec.get('audio_s'),
+                          'words': rl.count_words(clean), 'turn': t.id, 'conn': t.conn, 'at': rl.now()})
+        self._spawn(self.send({'t': 'final', 'text': clean, 'lang': None}, t.conn))
+        return True
 
     async def _eot_loop(self):
         """Adaptive end of turn (W6.2): after the last committed segment wait eot_question_s / eot_default_s /
@@ -1174,12 +1419,13 @@ class RideCore:
                         quiet_since = max(quiet_since, self.vad_off_at)
                     if self.partial_at and self.partial_at > last['mono']:
                         quiet_since = max(quiet_since, self.partial_at)
-                    wait = rl.eot_wait(last['text'], c['eot_question_s'], c['eot_default_s'], c['eot_open_s'])
+                    wait = c['eot_default_s'] if last.get('clip') is not None else \
+                        rl.eot_wait(last['text'], c['eot_question_s'], c['eot_default_s'], c['eot_open_s'])
                     if now - quiet_since < wait:
                         continue
                 items, self.pending = self.pending, []
                 for p in items:
-                    self.queue.add(p['text'], p['t_end'], p['t_final'], p['conn'])
+                    self.queue.add(p['text'], p['t_end'], p['t_final'], p['conn'], p.get('clip'), p.get('audio_s') or 0.0)
                 if len(items) > 1:
                     self.turns.write({'event': 'eot_joined', 'parts': len(items), 'at': rl.now()})
                 log.info('end of turn: %d segment(s) queued (queued=%d)', len(items), len(self.queue))
@@ -1257,15 +1503,19 @@ class RideCore:
         turn = self.new_turn(q.get('epoch'))
         stale_prefix, self.stale_prefix = self.stale_prefix, []
         stale, self.stale_note = self.stale_note, False
-        rider_text = ' '.join(stale_prefix + [q['text']])
+        rider_text = ' '.join(x for x in stale_prefix + [q['text']] if x)
         turn.rider_text = rider_text
+        clips = q.get('clips') or []
+        turn.clips = len(clips)
+        turn.live = list(q.get('live') or [])
         self.active = turn
         self.passthrough = False
         await self.push_state()
         ages = rl.sensor_ages(self.sensors, self.sensors_at, time.monotonic())
         since, ride_log = self.since_block()
         text = rl.build_turn(rider_text, self.sensors, ages, self.cfg['sensor_max_age_s'], self.interrupted,
-                             self.cfg['rider_name'], stale=stale, since=since, ride_log=ride_log)
+                             self.cfg['rider_name'], stale=stale, since=since, ride_log=ride_log,
+                             trail_tool=TRAIL_TOOL)
         self.interrupted = False
         turn.usage['stt_audio_s'] = self.take_stt_s()
         self.unfinished.add(turn)
@@ -1273,14 +1523,19 @@ class RideCore:
         rec.update({'event': 'turn', 'turn': turn.id, 'conn': turn.conn, 'delivery': 'ok', 'engine':
                     self.cfg['tts_engine'], 'route': self.route, 'stt_engine': self.conn_stt,
                     'parts': q['parts'] + len(stale_prefix),
-                    'text': rider_text, 'stale_combined': bool(stale_prefix),
+                    'text': rider_text, 'stale_combined': bool(stale_prefix), 'live': bool(turn.live),
                     'sensors': text.split('\n')[0][-160:], 'end_of_speech': q['t_end_speech'],
                     'final': q['t_final']})
+        meta = {'rider_text': rider_text, 'sensors': self.sensors, 'turn': turn.id}
+        if clips:      # R4-1: Hermes transcribes the clip(s); the context line travels as channel_context
+            rec['audio_s'] = q.get('audio_s')
+            meta.update(audio=clips, context=text.split('\n', 1)[0])
+            text = rider_text
         rec['submit'] = rl.now()
         self.session_turns += 1                    # P3: this conversation had a turn (Ride Summary prompt at reset)
         watch = asyncio.ensure_future(self._watch_turn(turn))
         try:
-            await self.submit(turn, text, {'rider_text': rider_text, 'sensors': self.sensors, 'turn': turn.id})
+            await self.submit(turn, text, meta)
         except Exception as e:
             log.warning('submit failed: %s', redact(repr(e))[:200])
             rec.setdefault('errors', []).append('submit: ' + redact(repr(e))[:120])
@@ -1370,6 +1625,88 @@ class RideCore:
                 u[dst] = u.get(dst, 0) + v
         u['llm_requests'] = u.get('llm_requests', 0) + 1
 
+    # ------------------------------------------------------------ R6: live tuning (tools/ride_tune.py)
+    def tune_dir(self):
+        return os.path.dirname(os.path.abspath(self.cfg['log_dir'])) if self.cfg.get('log_dir') else None
+
+    def tune_apply(self):
+        """Read tune.json (overrides beside the logs), set the effective values, write tune_state.json for the tool.
+        A missing, unreadable or junk entry falls back to the config value. Returns {key: [old, new]} of changes."""
+        base = self.tune_dir()
+        if not base:
+            return {}
+        path, over = os.path.join(base, 'tune.json'), {}
+        try:
+            st = os.stat(path)
+            self.tune_mtime = (st.st_mtime_ns, st.st_size)
+            with open(path) as f:
+                over = json.load(f)
+        except FileNotFoundError:
+            self.tune_mtime = None
+        except (OSError, ValueError):
+            over = {}
+        if not isinstance(over, dict):
+            over = {}
+        changes = {}
+        for k, (c, lo, hi) in TUNE_KEYS.items():
+            v = over.get(k)
+            v = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v else self.tune_conf[k]
+            v = round(max(lo, min(hi, v)), 3)
+            if v != self.cfg[c]:
+                changes[k] = [self.cfg[c], v]
+                self.cfg[c] = v
+        # R6: the gate's speed ceiling (cap_db) moves with the standstill value, or a stricter VAD stops at the old cap
+        self.cfg['vad_cap_db'] = round(max(-60.0, min(-3.0, self.tune_cap_conf + self.cfg['vad_base_db']
+                                                      - self.tune_conf['mic_base_db'])), 3)
+        state = {'config': dict(self.tune_conf),
+                 'effective': {k: self.cfg[c] for k, (c, _lo, _hi) in TUNE_KEYS.items()}}
+        try:
+            tmp = os.path.join(base, 'tune_state.json.tmp')
+            with open(tmp, 'w') as f:
+                json.dump(state, f)
+            os.replace(tmp, os.path.join(base, 'tune_state.json'))
+        except OSError as e:
+            log.warning('tune state not written: %s', e)
+        return changes
+
+    async def _tune_watch(self):
+        path = os.path.join(self.tune_dir(), 'tune.json')
+        while True:
+            await asyncio.sleep(float(self.cfg['tune_poll_s']))
+            try:
+                st = os.stat(path)
+                sig = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                sig = None
+            if sig == self.tune_mtime:
+                continue
+            changes = self.tune_apply()
+            if not changes:
+                continue
+            self.turns.write({'event': 'tune', 'changes': changes, 'at': rl.now()})
+            log.info('ride: live tuning %s', changes)
+            msg = {'t': 'tune'}
+            if 'mic_base_db' in changes:
+                msg['vad'] = {'base_db': self.cfg['vad_base_db'], 'cap_db': self.cfg['vad_cap_db']}
+            if 'wake_threshold' in changes:
+                msg['wake'] = {'threshold': self.cfg['wake_threshold']}
+            if self.ws is not None and not self.ws.closed:
+                await self.send(msg, self.conn)
+
+    @staticmethod
+    def said_more(items):
+        """R6: do the utterances that came after a reply make it stale? Text does. A Hermes STT clip has no text until
+        its own turn runs, so its words are unknown (on the 28 Nov rides most were wind and came back empty): it
+        does not. The clip stays its own next turn, answered if it had words, silent (R5-1) if it was empty."""
+        return any(i.get('text') or i.get('clip') is None for i in items)
+
+    def keep_reply(self, turn, items):
+        if turn.rec.get('kept_reply'):
+            return
+        turn.rec['kept_reply'] = True
+        self.turns.write({'event': 'kept_reply', 'turn': turn.id, 'why': 'unknown_clip',
+                          'clips': sum(1 for i in items if i.get('clip') is not None), 'at': rl.now()})
+
     async def discard_stale(self, turn, new_text, why):
         """W6.1: the reply is stale (the rider kept talking): never play it, answer everything in one turn."""
         if turn.cancelled:
@@ -1419,12 +1756,22 @@ class RideCore:
             if not turn.streams:
                 break
             await asyncio.sleep(0.1)
+        if turn.live:                  # R4-3: the reply text goes back to the live model as ask_hermes' result
+            turn.items.put_nowait(None)
+            await turn.speaker
+            turn.rec['reply'] = ' '.join(turn.texts)
+            text = turn.rec['reply'] or (FALLBACK_REPLY if not turn.ok or not turn.suppressed else '')
+            for call_id in turn.live:
+                await self.deliver(turn, {'t': 'live_result', 'id': call_id, 'text': text, 'ok': turn.ok})
+            turn.finished.set()
+            self._spawn(self._finish(turn))
+            return
         if not turn.segs and not turn.cancelled and not turn.stale and turn.held is None:
             if turn.texts and self.cfg['tts_engine'] == 'hermes':
                 turn.rec['fallback'] = 'direct_tts'     # Hermes produced no audio: speak the reply ourselves
                 for t in turn.texts:
                     turn.items.put_nowait(('say', t))
-            elif not turn.texts and not turn.suppressed and turn.kind == 'turn':
+            elif not turn.texts and not turn.suppressed and turn.kind == 'turn' and not self.empty_clip(turn):
                 turn.rec['fallback'] = 'no_reply'
                 turn.items.put_nowait(('say', FALLBACK_REPLY))
         turn.items.put_nowait(None)
@@ -1503,6 +1850,8 @@ class RideCore:
         if turn is None:
             log.info('reply for the ride chat while no phone is attached: not spoken')
             return False
+        if self.empty_clip(turn):
+            return True                        # R5: a reply to a clip with no words: not spoken
         turn.rec.setdefault('first_output', rl.now())
         if turn.kind == 'turn' and rl.is_filler(text):
             turn.suppressed = True
@@ -1510,6 +1859,8 @@ class RideCore:
             self.turns.write({'event': 'filler_suppressed', 'turn': turn.id, 'text': text, 'at': rl.now()})
             return True
         turn.texts.append(text)
+        if turn.live:
+            return True                        # R4-3: the text is the live model's tool result; Ride speaks nothing
         if speak or new_notice:
             turn.items.put_nowait(('say', text))
         if new_notice:
@@ -1527,7 +1878,11 @@ class RideCore:
         turn, notice = self._target()
         if turn is None:
             return False
+        if self.empty_clip(turn):
+            return True                        # R5: no audio for a clip with no words
         turn.rec.setdefault('first_output', rl.now())
+        if turn.live:
+            return True                        # R4-3: no Ride audio while the live model talks
         turn.items.put_nowait(('seg', data, mime))
         if notice:
             self._close_notice(turn)
@@ -1547,7 +1902,7 @@ class RideCore:
     # Hermes streaming TTS (PCM) ------------------------------------------------
     def pcm_begin(self, sample_rate, channels, sample_width):
         turn = self.active
-        if turn is None or turn.cancelled or not self.deliverable(turn):
+        if turn is None or turn.cancelled or turn.live or not self.deliverable(turn) or self.empty_clip(turn):
             return None
         turn.streams += 1
         turn.rec.setdefault('first_output', rl.now())
@@ -1621,9 +1976,12 @@ class RideCore:
         if turn.segs == 0 and turn.kind == 'turn' and not turn.hold_checked:
             turn.hold_checked = True
             if self.pending or self.queue.has_epoch(turn.conn):
-                more = ' '.join([p['text'] for p in self.pending] + [i['text'] for i in self.queue.items])
-                await self.discard_stale(turn, more, 'said_more_while_thinking')
-                return
+                later = list(self.pending) + list(self.queue.items)
+                if self.said_more(later):
+                    more = ' '.join(p['text'] for p in later)
+                    await self.discard_stale(turn, more, 'said_more_while_thinking')
+                    return
+                self.keep_reply(turn, later)
             if self.rider_talking():
                 turn.held = [(data, mime)]
                 self.held_turn = turn
@@ -1988,7 +2346,7 @@ def make_app(core, key):
     app.router.add_get('/worklet.js', static('worklet.js', 'text/javascript'))
     # WP6: gesture.js (WP4) and orb.js (WP5) were missing here, so a real page got 404 and its script stopped
     for js in ('client_state.js', 'gate.js', 'wake.js', 'stt.js', 'telemetry.js', 'kws_worker.js', 'gesture.js', 'orb.js',
-               'reset.js', 'orb_motion.js'):
+               'reset.js', 'orb_motion.js', 'live.js'):
         app.router.add_get('/' + js, static(js, 'text/javascript'))
     app.router.add_get(r'/{dir:cues|clips|vendor}/{name}', asset)
     app.router.add_get('/silence.mp3', static('silence.mp3', 'audio/mpeg'))

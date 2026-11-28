@@ -1,6 +1,47 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
+
+### Speech-to-text through Hermes (local Whisper)
+- **`stt_engine: hermes`**: Ride can hand speech-to-text to Hermes. Each finished phrase goes to the gateway as an ordinary
+  `VOICE` `MessageEvent` with a 16 kHz WAV clip cached by the public `cache_audio_from_bytes_async`; the sensor line
+  travels as `channel_context`. Hermes transcribes it with the user's `stt.provider`. Ride was ridden on local
+  Whisper `base` (`stt.provider: local`, faster-whisper on the host: audio stays on the host, no STT credits). The
+  transcript comes back through the gateway's public transcript echo (`stt_echo_transcripts`), is logged and shown,
+  and is never spoken.
+- **No words, no reply**: a clip turn that gets no transcript speaks nothing (no "nothing came through" line), logged
+  `dropped: empty_transcript`.
+- **Blank clips no longer discard the answer**: a clip still waiting for its transcript used to make a ready reply
+  stale (`said_more_while_thinking`, `kept_talking`). Now only a clip with words does; otherwise the reply plays
+  (`kept_reply`). A turn carrying a discarded question is answered even when its own clip is empty.
+
+### Tunable VAD and wake sensitivity, live
+- New setting `wake_threshold` (sherpa keyword threshold, default `0.25`, 0.05-0.9, `RIDE_WAKE_THRESHOLD`).
+- `tools/ride_tune.py vad|wake up|down|set`, `show`, `reset`: small steps (VAD +/-3 dB, -70 to -5 dBFS; wake
+  +/-0.05) written to `tune.json` in the plugin data folder. The server polls it every second, applies it over the
+  config, logs a `tune` event and pushes `{t:'tune'}`; the page re-configures the gate at once, rebuilds the wake
+  spotter beside the old one (the old one keeps listening until the new one is ready) and confirms with `tuned`.
+  No restart. The gate's speed ceiling moves with a stricter VAD so a high value is not capped at speed.
+
+### Braking and trail braking from the whole ride at 30 Hz
+- The page samples motion at 30 Hz for the whole ride (chunks of up to 30 s, no position) through the existing
+  outbox; stored as `rides/<ride>.hz30.jsonl`, about 2.2 MB per riding hour; malformed chunks dropped and logged.
+- `ride_character.py` judges every braking event (set-up grab, abrupt release; an abrupt release while leaned is a
+  pogo and ranks worst) and every corner (trail present, eased into the lean, drive out, coast gap). Never peak G;
+  results are compared with the rider's own rides in words. Feedback only in the Ride Summary or when asked.
+
+### Live voice mode (optional, off by default)
+- `voice_mode: live` with `live_provider: openai` (realtime over WebRTC, ephemeral client secret minted on the
+  server) or `elevenlabs` (an ElevenLabs agent over a signed-URL WebSocket; setup in
+  `docs/elevenlabs-agent-setup.md`). Outbound only: the vendor model talks and reaches the agent through an
+  `ask_hermes` client tool on the page, run as an ordinary Ride turn. No inbound route. `chained` stays the default.
+
+### Docs and housekeeping
+- `docs/VOICE-AND-MODELS.md`: the three STT engines, the local Whisper setup, live tuning, voice mode.
+- `docs/MANUAL.md`: tuning by voice ("VAD up", "wake down"), braking feedback, empty clips.
+- `tools/ride_tune.py` falls back to `~/.hermes` when `HERMES_HOME` is unset.
+
+## 0.2.0 (catalog review fixes)
 
 ### Catalog review (PR #153414, from `37c4c678`)
 - **Reset without private gateway internals**: the phone's reset now cancels the lane's turn with

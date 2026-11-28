@@ -30,6 +30,17 @@ class Docs(unittest.TestCase):
             self.assertIn(f'- name: {env}', y)
         self.assertNotIn('?k=', y)                          # key links are retired (AUD-R3-05)
 
+    def test_round_4_settings_are_documented(self):          # R4-1: README settings row + env row + plugin.yaml
+        y, readme = read('plugin.yaml'), read('README.md')
+        for env in ('RIDE_VOICE_MODE', 'RIDE_LIVE_PROVIDER'):
+            self.assertIn(f'- name: {env}', y)
+            self.assertIn(f'| `{env}` |', readme)
+        for key in ('voice_mode', 'live_provider', 'stt_engine: hermes'):
+            self.assertIn(f'`{key}`', readme)
+        sec = readme[readme.index('### 2. Speech-to-text (STT)'):readme.index('### 3. The language model')]
+        self.assertIn('`hermes`', sec)
+        self.assertIn('channel_context', sec)
+
     def test_no_model_setting_is_advertised(self):          # D6: no shipped code reads one
         y = read('plugin.yaml')
         block = re.search(r'^config_schema:\n((?:  .*\n)+)', y, re.M).group(1)

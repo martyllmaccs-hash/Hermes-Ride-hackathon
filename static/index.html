@@ -158,6 +158,7 @@ button:disabled{color:#444;border-color:#1a1a1a}
 <script src="orb_motion.js"></script>
 <script src="orb.js"></script>
 <script src="reset.js"></script>
+<script src="live.js"></script>
 <script>
 'use strict';
 // Protocol v2 page: everything that can run here does (gate, wake word, STT, cues, telemetry); the server gets text,
@@ -308,6 +309,7 @@ function connect() {
       wakeRe = rideWakeRe((cfg.wake || {}).alts);      // 10 Nov: the configured wake word (default "Hey Hermes")
       dbl.configure({interval_ms: rideDoubleTapMs(cfg)}); orb.setDesign(rideOrbDesign(cfg)); shown = '';
       orbMotion.setGain(rideOrbMotionGain(cfg, reducedMotion()));
+      live.configure(cfg);                             // R4-3/4: voice_mode, live_provider
       linkEpoch = m.epoch;
       helloWaiters.splice(0).forEach(r => r(true));
       const extra = [].concat(cfg.cues ? [...cfg.cues.wake, cfg.cues.thinking, cfg.cues.done, cfg.cues.mute, cfg.cues.unmute,
@@ -320,8 +322,10 @@ function connect() {
     if (m.t === 'hello') listening();
     if (m.t === 'token' || m.t === 'token_error' || m.t === 'stt_backoff') stt.onServer(m);
     else if (m.t === 'telemetry_ack') onAck(m);
+    else if (m.t === 'live' || m.t === 'live_failed' || m.t === 'live_result' || m.t === 'live_context') live.onServer(m);
     else if (m.t === 'wake_hit') { if (gate.state() === 'probe') { gate.probeResult(true); C.wake(); } }   // server route
     else if (m.t === 'wake_miss') gate.probeResult(false);
+    else if (m.t === 'tune') onTune(m);              // R6: live tuning ("VAD up", "wake up")
     else if (m.t === 'heard') gate.heard();          // R3-5, server route: Scribe hears speech, keep the window open
     else if (m.t === 'stt') { if (m.epoch === linkEpoch) onServerStt(m); }   // AUD-R3-06, server route
     else if (m.t === 'state') { if (m.s === 'thinking') gate.setBusy(true); else if (m.s === 'listening') gate.setBusy(false); }
@@ -331,7 +335,7 @@ function connect() {
   };
   ws.onclose = ev => {
     wsOpen = false; helloSeen = false; sttProven = false; srvStt = null; linkEpoch = null;
-    C.onClose(); stt.linkDown(); gate.setBusy(false); pcmBatch = [];
+    C.onClose(); stt.linkDown(); gate.setBusy(false); pcmBatch = []; live.end('closed');
     if (ev.code === 4000) { replaced = true; return; }      // another page took over
     const delay = [1000, 2000, 4000, 8000, 15000][Math.min(tries++, 4)];
     setTimeout(connect, delay);
@@ -403,10 +407,11 @@ function sendPcm(f) {
   }
 }
 const gate = RideGate({engine: 'sherpa'}, ev => {
-  if (ev.e === 'open') { if (route === 'phone') stt.open(); listening(); showMic(); }
-  else if (ev.e === 'close') { stt.close(); pcmBatch = []; if (route === 'server') srvStt = null; listening(); flushUsage(); showMic(); }
+  if (ev.e === 'open') { if (!live.start() && route === 'phone') stt.open(); listening(); showMic(); }   // R4-3: live takes the window
+  else if (ev.e === 'close') { live.end('window'); stt.close(); pcmBatch = []; if (route === 'server') srvStt = null; listening(); flushUsage(); showMic(); }
   else if (ev.e === 'audio') {
-    if (route === 'phone') stt.audio(ev.pcm);
+    if (live.active()) live.audio(ev.pcm);          // R4-3/4: the live session hears the rider, not Ride's STT
+    else if (route === 'phone') stt.audio(ev.pcm);
     else sendPcm(ev.pcm);
   } else if (ev.e === 'vad') send({t: 'vad', s: ev.s, at: ev.at});
   else if (ev.e === 'state') {
@@ -416,6 +421,45 @@ const gate = RideGate({engine: 'sherpa'}, ev => {
     if (ev.s === 'awake') flushTelemetry(true);
   }
 });
+// ---- R4-3/4: voice_mode live (live.js). After a wake the window is the live provider's: the server mints the
+// credential, the provider's model talks and asks Hermes through ask_hermes. Its voice plays outside the <audio>
+// queue (a WebRTC stream for OpenAI, PCM through the AudioContext for ElevenLabs); a failure says the status clip once
+// and leaves this window to the chained path.
+let liveEl = null;
+const live = RideLive({
+  send, heard: () => gate.heard(), status: () => C.clip('reconnecting'), log: diag,
+  fallback: () => { if (gate.isOpen() && route === 'phone') stt.open(); listening(); },
+  providers: {
+    openai: cb => RideLiveOpenAI(Object.assign({
+      RTCPeerConnection: window.RTCPeerConnection, fetch: (u, o) => fetch(u, o),
+      micTrack: () => micTracks.find(t => t.readyState !== 'ended') || null,
+      playStream: st => { if (!st) return; liveEl = liveEl || new Audio(); liveEl.autoplay = true; liveEl.srcObject = st;
+                          try { Promise.resolve(liveEl.play()).catch(() => {}); } catch (e) {} },
+      stopStream: () => { if (liveEl) { try { liveEl.pause(); } catch (e) {} liveEl.srcObject = null; } },
+    }, cb)),
+    elevenlabs: cb => RideLiveElevenLabs(Object.assign({WebSocket, setTimeout, playPcm: livePcm, stopPcm: livePcmStop}, cb)),
+  },
+});
+// R4-4: the ElevenLabs agent's voice (base64 PCM) is scheduled back to back on the page's AudioContext; an interruption
+// or the window's end stops what is still queued
+let livePcmAt = 0, livePcmSrcs = [];
+function livePcm(pcm, rate) {
+  if (!ac || !pcm.length) return;
+  try {
+    const buf = ac.createBuffer(1, pcm.length, rate), ch = buf.getChannelData(0);
+    for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 32768;
+    const src = ac.createBufferSource();
+    src.buffer = buf; src.connect(ac.destination);
+    livePcmAt = Math.max(livePcmAt, ac.currentTime + 0.05);
+    src.start(livePcmAt); livePcmAt += buf.duration;
+    livePcmSrcs.push(src);
+    src.onended = () => { livePcmSrcs = livePcmSrcs.filter(x => x !== src); };
+  } catch (e) {}
+}
+function livePcmStop() {
+  for (const s of livePcmSrcs.splice(0)) try { s.stop(); } catch (e) {}
+  livePcmAt = 0;
+}
 // AUD-V2-12: Scribe audio is billed whether or not it became a transcript: report it as it is sent (1 Hz and when
 // the gate closes); while the link is down it stays counted in stt.js until it can be sent
 function flushUsage() {
@@ -427,6 +471,42 @@ function configureGate() {               // cfg from hello: thresholds, pre-roll
   const v = cfg.vad || {};
   gate.configure({base_db: v.base_db, k: v.k, cap_db: v.cap_db, hangover_ms: v.hangover_ms,
                   preroll_ms: v.preroll_ms, wake_preroll_ms: v.wake_preroll_ms, window_s: cfg.window_s});
+}
+
+// R6: live tuning. {t:'tune', vad:{base_db}, wake:{threshold}} from the server mid-ride. The gate takes a new VAD
+// threshold at once; a new wake threshold needs a new sherpa spotter (the threshold is fixed when it is built), so one
+// is loaded beside the old, which keeps listening until the new one is ready and is then stopped. A failed load keeps
+// the old one. Each change is answered with {t:'tuned'} (the values now in use).
+let tuneGen = 0;
+function tunedAck(ok) {
+  send({t: 'tuned', ok, vad_base_db: gate.opts().base_db, wake_threshold: Number((cfg.wake || {}).threshold) || null});
+}
+function onTune(m) {
+  const db = Number(m.vad && m.vad.base_db), th = Number(m.wake && m.wake.threshold);
+  const w = cfg.wake || {};
+  if (m.vad && isFinite(db) && db >= -70 && db <= -5) {
+    const cap = Number(m.vad.cap_db), v = {base_db: db};
+    if (isFinite(cap) && cap >= -60 && cap <= 0) v.cap_db = cap;    // the speed ceiling moves with the base
+    cfg.vad = Object.assign({}, cfg.vad || {}, v); configureGate();
+  }
+  if (!(m.wake && isFinite(th) && th > 0 && th < 1 && th !== Number(w.threshold))) { tunedAck(true); return; }
+  if (capStopped || engineName !== 'sherpa' || !wakeEngine) {   // no spotter to rebuild: used at the next load
+    cfg.wake = Object.assign({}, w, {threshold: th}); tunedAck(true); return;
+  }
+  const gen = ++tuneGen;
+  rideSherpaEngine({base: w.model_url || 'vendor/', threshold: th, score: w.score, keywords: rideKwsName(w)}).then(eng => {
+    if (capStopped || gen !== tuneGen || engineName !== 'sherpa') { eng.stop(); return; }
+    const old = wakeEngine;
+    cfg.wake = Object.assign({}, cfg.wake || {}, {threshold: th});
+    useEngine('sherpa', eng);
+    if (old && old !== eng) { try { old.stop(); } catch (e) {} }
+    wakeStatus('wake threshold ' + th);
+    tunedAck(true);
+  }, err => {
+    if (gen !== tuneGen) return;
+    wakeStatus('wake threshold not changed: ' + String(err && err.message || err).slice(0, 60));
+    tunedAck(false);
+  });
 }
 
 // ---- wake engine: sherpa if it loads within 8 s, else transcript (and sherpa as soon as it is ready, Fix D)
@@ -447,6 +527,8 @@ let wakeMs = null;
 function sendHello() {
   const caps = {wake: engineName, stt: route};
   if (wakeMs !== null) caps.wake_ms = wakeMs;
+  const mms = hz30.motionMs();                         // R4-2: the measured native devicemotion interval, once known
+  if (mms !== null) caps.motion_ms = mms;
   send({t: 'hello', v: 2, ua: navigator.userAgent, ride: RIDE, caps});
 }
 function useEngine(name, eng) {
@@ -732,7 +814,7 @@ function setMuted(on) {
   // wait, and a MUTE pressed then must not be lost (the fresh worklet handler reads the flag)
   if (!micStarted || capStopped || !!on === muted) return;
   muted = !!on;
-  if (muted) { gate.sleep(); gate.dropPreroll(); stt.close(); pcmBatch = []; flushUsage(); }
+  if (muted) { live.end('muted'); gate.sleep(); gate.dropPreroll(); stt.close(); pcmBatch = []; flushUsage(); }
   if (wakeEngine) try { wakeEngine.reset(); } catch (e) {}
   C.setMuted(muted); listening(); showMic(); paintMute();
   diag(muted ? 'muted' : 'unmuted');
@@ -774,6 +856,7 @@ const rst = RideReset(RWAIT, {
 $('resetfill').style.transitionDuration = RWAIT.hold_ms + 'ms';
 function resetNow() {
   resetSent = true;
+  live.end('reset');
   C.resetCue(true);
   try { sessionStorage.setItem('ride-reset', '1'); } catch (e) {}
   diag('resetting: the page reloads, then tap the orb again');
@@ -844,6 +927,7 @@ setInterval(micWatchdog, MW.tick_ms);
 
 // ---- telemetry: native-rate motion + GPS -> 1 Hz records, IndexedDB log, batches every 30 s
 const tel = RideTelemetry(), outbox = RideOutbox();
+const hz30 = RideHz30();                 // R4-2b: the whole ride at 30 Hz, in chunks of up to 30 s, through the same outbox
 let db = null, fix = null, lastMotion = 0, lastRec = null;
 function idb() {
   return new Promise(res => {
@@ -863,6 +947,7 @@ function onMotion(e) {
   const m = {g, la: la || [0, 0, 0], rot: rr && rr.alpha != null ? [rr.beta, rr.gamma, rr.alpha] : null};
   tel.onMotion(m);
   lastMotion = Date.now();
+  hz30.onMotion(m, lastMotion, tel.calibration(), e.interval);
   if (orbMotion.gain()) { const t = clock(); orbMotion.feed(m, t); orb.motion(t); }   // P4: the same sample moves the orb
 }
 function startGps() {
@@ -893,12 +978,27 @@ function flushTelemetry(force) {
   const now = Date.now();
   if (!wsOpen || !outbox.size() || (!force && now - lastFlush < 1000 * (cfg.telemetry_batch_s || 30))) return;
   lastFlush = now;
-  send({t: 'telemetry', ride: RIDE, batch: outbox.batch(600)});
+  const batch = outbox.batch(600, HZ30_PER_BATCH);
+  lastBatchFull = batch.length >= 600 || batch.filter(r => r.kind === 'hz30').length >= HZ30_PER_BATCH;
+  send({t: 'telemetry', ride: RIDE, batch});
 }
-function onAck(m) { if (m.ride === RIDE) outbox.ack(m.upto); }
+// R4-2b: a chunk is ~20-35 KB (30 s at 30 Hz), so 12 per batch stay well under the 1 MB WebSocket frame. After a long
+// signal gap the backlog drains batch by batch: the ack of a full batch sends the next one at once.
+const HZ30_PER_BATCH = 12;
+let lastBatchFull = false;
+function onAck(m) {
+  if (m.ride !== RIDE) return;
+  const before = outbox.size();
+  outbox.ack(m.upto);
+  if (lastBatchFull && outbox.size() && outbox.size() < before) { lastBatchFull = false; flushTelemetry(true); }
+}
 function telemetryTick() {
   const rec = tel.tick(Date.now());
   if (rec) { lastRec = rec; outbox.add(rec); store(rec); gate.setSpeed(rec.spd || 0); }
+  hz30.tick(Date.now());
+  // R4-2b: a finished 30 Hz chunk joins the outbox behind this second's record (t = now + 0.5 ms, never a record's t),
+  // so the queue stays in t order and an ack (by t) never drops a chunk that was not sent
+  for (const c of hz30.take()) { const x = Object.assign({ride: RIDE}, c, {t: Date.now() + 0.5}); outbox.add(x); store(x); }
   orbMotion.setCal(tel.calibration()); orbMotion.setScreenAngle(screenAngle());   // P4: once a second, no new timer
   if (gate.state() !== 'sleep') sendSensors();
   flushTelemetry(false); flushUsage();

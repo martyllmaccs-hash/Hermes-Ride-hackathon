@@ -1,7 +1,7 @@
 name: hermes-ride
 label: Hermes-Ride (motorcycle voice)
 kind: platform
-version: 0.2.0
+version: 0.3.0
 requires_hermes: ">=0.23.0"
 description: >
   Hands-free voice chat with your Hermes agent from a phone mounted on a
@@ -120,9 +120,30 @@ optional_env:
     prompt: "Ride chat id"
     password: false
   - name: RIDE_STT_ENGINE
-    description: "Speech-to-text engine: scribe (default, ElevenLabs Scribe v2 realtime) or whistle (offline Whistle on this Hermes host, batch, no Scribe credits; forces the server route)"
-    prompt: "STT engine (scribe/whistle)"
+    description: "Speech-to-text engine: scribe (default, ElevenLabs Scribe v2 realtime), whistle (offline Whistle on this Hermes host, batch, no Scribe credits; forces the server route) or hermes (each finished phrase goes to the gateway as a voice message and Hermes transcribes it with its own stt provider; forces the server route, no partial text)"
+    prompt: "STT engine (scribe/whistle/hermes)"
     password: false
+  - name: RIDE_VOICE_MODE
+    description: "chained (default: wake word, speech-to-text, Hermes, text-to-speech, as today) or live (a live speech-to-speech session opened after the wake word, see RIDE_LIVE_PROVIDER; chained is its fallback). Unknown values are chained with a logged warning"
+    prompt: "Voice mode (chained/live)"
+    password: false
+  - name: RIDE_LIVE_PROVIDER
+    description: "Live voice provider for voice_mode live: elevenlabs (default: an ElevenLabs agent talks and calls Hermes through one client tool, ask_hermes, run on the phone) or openai (OpenAI realtime, the same shape); either can reword the reply, chained mode keeps it exact. Unknown values are elevenlabs with a logged warning"
+    prompt: "Live provider (elevenlabs/openai)"
+    password: false
+  - name: RIDE_LIVE_MODEL
+    description: "OpenAI realtime model for voice_mode live with live_provider openai (default empty = gpt-realtime)"
+    prompt: "OpenAI realtime model"
+    password: false
+  - name: RIDE_ELEVENLABS_AGENT_ID
+    description: "The ElevenLabs agent for voice_mode live with live_provider elevenlabs (docs/elevenlabs-agent-setup.md: one client tool ask_hermes, no custom LLM); empty = live is refused and the window runs chained"
+    prompt: "ElevenLabs agent id"
+    password: false
+  - name: OPENAI_API_KEY
+    description: "Only for voice_mode live with live_provider openai: the server mints a short-lived client secret with it for each live conversation; the key never reaches the phone"
+    prompt: "OpenAI API key"
+    url: "https://platform.openai.com/api-keys"
+    password: true
   - name: RIDE_STT_FALLBACK
     description: "What a Whistle page switches to after a Whistle failure: scribe (default: the gated audio then goes through this host to ElevenLabs Scribe for the rest of that page load) or none (the page keeps hearing that recognition is down)"
     prompt: "STT fallback (scribe/none)"
@@ -155,7 +176,23 @@ config_schema:
   stt_engine:
     type: str
     default: "scribe"
-    description: "Which speech-to-text hears a finished phrase: scribe (default, ElevenLabs Scribe v2 realtime on both routes) or whistle (offline Whistle on this Hermes host, batch; forces the server route and spends no Scribe credits). Set it as platforms.ride.extra.stt_engine or RIDE_STT_ENGINE. Unknown names fall back to scribe with a logged warning."
+    description: "Which speech-to-text hears a finished phrase: scribe (default, ElevenLabs Scribe v2 realtime on both routes), whistle (offline Whistle on this Hermes host, batch; forces the server route and spends no Scribe credits) or hermes (the finished phrase goes to the gateway as a voice message, transcribed by Hermes's own stt provider; forces the server route). Set it as platforms.ride.extra.stt_engine or RIDE_STT_ENGINE. Unknown names fall back to scribe with a logged warning."
+  voice_mode:
+    type: str
+    default: "chained"
+    description: "chained (default, today's pipeline) or live (a live speech-to-speech session after the wake word; chained is the fallback). Set it as platforms.ride.extra.voice_mode or RIDE_VOICE_MODE."
+  live_provider:
+    type: str
+    default: "elevenlabs"
+    description: "The live provider for voice_mode live: elevenlabs (default) or openai. Set it as platforms.ride.extra.live_provider or RIDE_LIVE_PROVIDER."
+  live_model:
+    type: str
+    default: ""
+    description: "The OpenAI realtime model for voice_mode live with live_provider openai; empty = gpt-realtime. Set it as platforms.ride.extra.live_model or RIDE_LIVE_MODEL."
+  elevenlabs_agent_id:
+    type: str
+    default: ""
+    description: "The ElevenLabs agent for voice_mode live with live_provider elevenlabs (docs/elevenlabs-agent-setup.md). Set it as platforms.ride.extra.elevenlabs_agent_id or RIDE_ELEVENLABS_AGENT_ID."
   stt_fallback:
     type: str
     default: "scribe"

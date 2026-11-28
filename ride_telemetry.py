@@ -53,16 +53,98 @@ def clean_record(r):
     return sanitize(out)             # AUD-V2-08: telemetry strings are labels; nothing key/token-shaped is stored
 
 
+# R4-2b: the whole ride at 30 Hz (static/telemetry.js RideHz30), in chunks of up to 30 s, stored next to the 1 Hz log,
+# one chunk per line, in ``<ride_id>.hz30.jsonl``: {t0 epoch ms, t, hz 30, motion_ms?, uncal?, s: [[t_ms_offset,
+# lon_g, lat_g, lean_deg, pitch_dps, yaw_dps], ...]} (values may be null before calibration). Anything else is dropped.
+HZ30 = 30
+HZ30_MAX_SPAN_MS = 30500          # a chunk is under 30 s; half a second of slack for slot rounding
+HZ30_MAX_SAMPLES = 1000           # 30 s at 30 Hz = 900, plus slack
+HZ30_MAX_BYTES = 96 * 1024        # ~35 KB is a full chunk
+HZ30_PER_BATCH = 64
+_HZ30_LIMITS = (10.0, 10.0, 90.0, 2000.0, 2000.0)     # |G|, |G|, |deg|, |deg/s|, |deg/s|
+
+
+def clean_hz30(c):
+    """A phone 30 Hz chunk as stored, or None when it is malformed or oversize (the caller logs the drop)."""
+    if not isinstance(c, dict) or c.get('kind') != 'hz30':
+        return None
+    t0, t, hz, samples = c.get('t0'), c.get('t'), c.get('hz'), c.get('s')
+    if not (_num(t0) and _num(t) and hz == HZ30 and not isinstance(hz, bool) and isinstance(samples, list)
+            and 1 <= len(samples) <= HZ30_MAX_SAMPLES):
+        return None
+    out, prev = [], -1
+    for x in samples:
+        if not isinstance(x, list) or len(x) != 6 or not _num(x[0]) or not (prev < x[0] <= HZ30_MAX_SPAN_MS):
+            return None
+        prev = x[0]
+        row = [int(x[0])]
+        for v, lim in zip(x[1:], _HZ30_LIMITS):
+            if v is None:
+                row.append(None)
+            elif _num(v) and abs(v) <= lim:
+                row.append(v)
+            else:
+                return None
+        out.append(row)
+    rec = {'t0': int(t0), 't': int(t), 'hz': HZ30}
+    if _num(c.get('motion_ms')) and 0 < c['motion_ms'] < 1000:
+        rec['motion_ms'] = round(float(c['motion_ms']), 1)
+    if isinstance(c.get('uncal'), int) and not isinstance(c.get('uncal'), bool) and 0 <= c['uncal'] <= len(out):
+        rec['uncal'] = c['uncal']
+    rec['s'] = out
+    if len(json.dumps(rec, separators=(',', ':'))) > HZ30_MAX_BYTES:
+        return None
+    return rec
+
+
 class RideLog:
     def __init__(self, root):
         self.root = root
         self.seen = {}           # ride id -> set of t already stored
+        self.hz30_seen = {}      # ride id -> set of chunk t0 already stored (R4-2b)
         if root:
             os.makedirs(root, exist_ok=True)
 
     def path(self, ride):
         ok = RIDE_ID.fullmatch(ride or '') and redact(ride) == ride      # a token-shaped id is no ride id
         return os.path.join(self.root, f'{ride}.jsonl') if self.root and ok else None
+
+    def hz30_path(self, ride):
+        p = self.path(ride)
+        return p[:-6] + '.hz30.jsonl' if p else None
+
+    def append_hz30(self, ride, chunks):
+        """R4-2b -> (stored, highest t of the well-formed and malformed chunks alike, dropped). Idempotent by t0."""
+        p = self.hz30_path(ride)
+        if not p or not chunks:
+            return 0, None, len(chunks or ())
+        if ride not in self.hz30_seen:
+            seen = set()
+            if os.path.exists(p):
+                with open(p) as f:
+                    for line in f:
+                        try:
+                            seen.add(json.loads(line)['t0'])
+                        except (ValueError, KeyError, TypeError):
+                            continue
+            self.hz30_seen[ride] = seen
+        seen, lines, top, bad = self.hz30_seen[ride], [], None, 0
+        for b in chunks[:HZ30_PER_BATCH]:
+            if isinstance(b, dict) and _num(b.get('t')):
+                top = b['t'] if top is None else max(top, b['t'])
+            c = clean_hz30(b)
+            if c is None:
+                bad += 1
+                continue
+            if c['t0'] in seen:
+                continue
+            seen.add(c['t0'])
+            lines.append(json.dumps(c, separators=(',', ':')))
+        bad += max(0, len(chunks) - HZ30_PER_BATCH)
+        if lines:
+            with open(p, 'a') as f:
+                f.write('\n'.join(lines) + '\n')
+        return len(lines), top, bad
 
     def _seen(self, ride):
         if ride not in self.seen:

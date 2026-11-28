@@ -356,6 +356,7 @@ function RideClient(io) {
             endedTurns: [...endedTurns], dropTurns: [...dropTurns], word: word(), log: log.slice()};
   }
   return {word, colour, pulse, display, onMessage, onBinary, onOpen, onClose, recognition, sttDown, wake, setGate, noMic, setMuted, resetCue, state, toneStop, nowPlaying,
+          clip,                            // R4-3: a status clip by name (the live fallback says 'reconnecting' once)
           cfg: () => cfg};
 }
 if (typeof module === 'object' && module.exports) module.exports = {RideClient, rideDecodeFrame, RIDE_COLOURS, rideScaledWav, rideCueGain};

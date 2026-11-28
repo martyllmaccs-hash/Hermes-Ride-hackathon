@@ -47,6 +47,12 @@ class Page(unittest.TestCase):
     def test_telemetry(self):                     # W7: calibration on synthetic motion
         self.check('telemetry_test.js', 23)
 
+    def test_hz30(self):                          # R4-2b: the whole ride at 30 Hz, the outbox cap, the page wiring
+        self.check('hz30_test.js', 34)
+
+    def test_live(self):                          # R4-3: voice_mode live on the page (live.js)
+        self.check('live_test.js', 63)
+
     def test_page_glue(self):                     # index.html scripts in node: fallback, probe, token, wake, reply
         self.check('page_test.js', 27)
 
@@ -55,6 +61,9 @@ class Page(unittest.TestCase):
 
     def test_page_wake_engine(self):              # index.html with a fake sherpa Worker: runtime fallback, cfg
         self.check('page_wake_test.js', 19)
+
+    def test_page_live_tuning(self):              # R6: {t:'tune'} re-configures the gate, rebuilds the spotter
+        self.check('page_tune_test.js', 11)
 
     def test_page_server_route(self):             # index.html on stt_route=server: PCM backlog, wake handshake
         self.check('page_server_test.js', 15)

@@ -25,9 +25,16 @@ parked: a restart drops the Ride connection. Full list with ranges: the settings
 | how the agent names you | `rider_name` | "the rider" |
 | a different reply voice or voice model | `voice_id`, `tts_model` | from Hermes's `tts.elevenlabs` settings |
 | free, offline speech-to-text on your server instead of ElevenLabs Scribe | `stt_engine: whistle` | `scribe` |
+| whatever speech-to-text your Hermes already uses (its `stt` provider: Whistle, Whisper, ...) | `stt_engine: hermes` | `scribe` |
+| a live speech-to-speech conversation instead of the chained pipeline | `voice_mode: live` | `chained` |
+| which live provider talks in live mode | `live_provider` | `elevenlabs` (or `openai`) |
+| which OpenAI realtime model talks (`live_provider: openai`) | `live_model` | empty = `gpt-realtime` |
+| which ElevenLabs agent talks (`live_provider: elevenlabs`; set it up with `docs/elevenlabs-agent-setup.md`) | `elevenlabs_agent_id` | empty (live then falls back to chained) |
 | more time to pause between words before speech ends | `vad_hangover_ms` | `2000` ms (was `600`) |
 | drop very short Whistle clips (phantom "Thank you" phrases) | `min_phrase_s` | `0` (off); `3.2` drops clips under 3.2 s, silence included |
 | a less (or more) sensitive mic | `mic_base_db` (higher = less sensitive) | `-38` dBFS |
+| a wake word that wakes more (or less) easily | `wake_threshold` (lower = wakes more easily, more false wakes) | `0.25` |
+| change those two mid-ride, by voice, with no restart ("VAD up", "wake up") | `tools/ride_tune.py` (see *Live tuning*) | no overrides |
 | quieter or louder cues and status clips | `cue_gain` | `0.5` |
 | when the "doo, doo" thinking tone starts | `tone_first_s` | `1.2` s |
 | a slower or faster double tap to wake | `double_tap_ms` | `350` ms |
@@ -140,6 +147,17 @@ edges and telemetry, not your audio.
   cross-check), per-minute G stats and events (hard braking < -0.6 G, acceleration > 0.4 G, lean > 40°, stopped
   > 2 min, GPS lost). Every turn gets a "since last turn" line (distance, speeds, max lean, events with times) and
   the path of the full 1 Hz ride log. **`/graph`** shows speed, lean and G over time.
+- **The whole ride at 30 Hz** (round 4, for trail braking): next to the unchanged 1 Hz record the page samples motion
+  continuously at 30 Hz from the first motion sample to the end of the ride (no trigger: the analysis finds the
+  corners and braking itself). Each sample is the mean of the native motion samples in its 1/30 s slot (iOS Safari:
+  about 60 Hz, so about two), in the calibrated bike frame: time offset, forward and lateral G (0.001 G), lean (0.1°),
+  pitch and yaw rate (0.1°/s); a slot with no native sample is skipped (the offsets show the gap); before the
+  calibration settles its samples are marked (nulls) and skipped by the analysis. Samples go in chunks of up to 30 s
+  (`{kind: 'hz30', ...}`, `RIDE_HZ30_DEFAULTS` in `static/telemetry.js`) through the same IndexedDB-backed outbox and
+  telemetry batches: about 20 bytes a sample, **~0.6 KB/s, about 2.2 MB per riding hour**. A batch carries at most 12
+  chunks (well under the 1 MB WebSocket frame); after a long signal gap the backlog drains batch by batch (the ack of
+  a full batch sends the next one at once). The hello reports the measured native motion interval as
+  `caps.motion_ms` (after a reconnect: motion starts after the first hello) and every chunk carries it too.
 - **Usage**: per turn Scribe seconds (all audio sent, with or without a transcript), TTS characters and seconds,
   LLM tokens (from Hermes's `post_api_request` hook, routed to the turn whose Hermes `turn_id` it carries; events
   without one are ignored); a ride-end summary with an estimated cost, including turns still in flight and audio
@@ -202,6 +220,43 @@ summarises nothing itself.
   15 km/h: congested filtering; 95th-percentile braking from 0.35 G or acceleration from 0.3 G: spirited; else
   calm), and the output carries the caveat "not enough history for a baseline" with the number of rides it had.
   A ride with less than 3 minutes of moving time is `too short` and gets no character.
+- **Braking and trail braking** (round 4, from the 30 Hz stream in `rides/<ride>.hz30.jsonl`, `braking` in the tool's
+  JSON (round 5; it was `trail_braking`);
+  `null` with a caveat for a ride without it, so every older ride log still works). **Feedback only in the Ride
+  Summary and when the rider asks** ("how was my braking?": each turn's context tells the agent to run the tool on
+  the current ride log, which works mid-ride on the chunks received so far and says how old the newest one is). It is
+  never pushed during a ride: no spoken note after a corner, no alert. The chunks are joined into continuous runs (a
+  gap over 0.5 s starts a new one) and the corners and braking events are found in them. The two faults are an
+  **abrupt initial application** and an **abrupt release**; hard braking, even leaned in, and hard acceleration are
+  not faults: peak G and how fast the main braking rises are reported, never scored. Braking that eases as the lean
+  builds is noted as the safer pattern. The set-up and the release are judged on **every braking event, straight or
+  leaned** (round 5: smooth braking matters in all riding, not only in corners); the lean at the time is kept as
+  context, and an abrupt release while leaned (a pogo) ranks above the same release upright. The notes come in two
+  lists, `notes_braking` (the whole ride) and `notes_corners` (trailing, easing into the lean, the drive out, coast
+  gaps); `notes` is both. Per braking event and corner:
+  1. *Set-up*: does a light phase come before the main rise (the time from 5 % to 30 % of the event's peak is at
+     least 0.1 s), upright or already leaned? Missing = a **grab**.
+  2. *Main braking*: any rise rate, any peak.
+  3. *Trail*: deceleration falling while the lean rises. The key measure is the **tail**, the release from 10 % of
+     the peak to zero: how long it takes (smooth from 0.15 s) and the largest single-sample drop as a share of the
+     peak (smooth up to 15 %). A fall from 40 % or more of the peak to 5 % or less within two samples is an **abrupt
+     release** (`abrupt_release_count`); at lean it is a **pogo** (`pogo_count`) and ranks worst. Also recorded: whether the brake was still on after turn-in (trail present) and how far
+     into the lean it lasted (no fault either way).
+  4. *Drive out*: acceleration rising while the lean falls, its start scored the same way (no step); and a **coast
+     gap**, neither brake nor throttle at lean for 0.3 s or more between 3 and 4.
+  Output: counts and shares (corners, braking events, set-up present %, smooth tail %, pogo count, smooth drive-out %,
+  trail present %, eased into the lean %, coast gaps), the five worst events with time and a rough location
+  (3 decimals, from the 1 Hz log), `vs_usual` (each share against the median of the rider's own other rides with
+  30 Hz data, in words: more often, less often, about as usual; needs 3 such rides) and plain-words notes. No
+  absolute scale: the notes describe the curve's shape and how it compares with the rider's own rides; the Yes
+  prompt asks the agent to say them in plain words without raw numbers. The open points
+  are applied as defaults and marked **"default, to tune"** in the code and in the output's `defaults`: the trail may
+  end anywhere up to the apex; maintenance throttle is light steady acceleration, about 0.02 to 0.1 G; all
+  deceleration counts (the phone cannot tell the brake from engine braking or a hill); feedback only in the Ride
+  Summary. Tested on synthetic 30 Hz streams only (`tests/fixtures/trail_*.hz30.jsonl`: a good trail, a hard one, a
+  grab, a pogo release, a coast gap, hard braking held into the lean, vibration), and since 28 Nov 2026 run on
+  real rides (stop-start city riding so far, where most abrupt releases are traffic stops at nearly upright lean, and
+  lean from the calibration minute or after a mount shift is unreliable); the thresholds are still the defaults.
 - **Never invented**: a missing part is a caveat in the output (no motion data: pace only; lean and acceleration
   still calibrating at the start; no speed data), not a guessed value.
 - **Not checked yet**: how Hermes Desktop renders the Yes click and the reply in the old session, and how good the
@@ -264,7 +319,12 @@ Secrets (profile-scoped, e.g. `.env` or your secret manager), then restart that 
 | `RIDE_ALLOWED_USERS=rider` | gateway allowlist: the phone always speaks as user `rider` (`RIDE_USER_ID`) |
 | `RIDE_PORT`, `RIDE_HOST` | default `8790`, `127.0.0.1` |
 | `RIDE_STT_ROUTE` | `phone` (default: the phone talks to Scribe directly) or `server` (fallback: gated PCM relayed by the server) |
-| `RIDE_STT_ENGINE` | `scribe` (default: realtime Scribe on both routes, as before) or `whistle` (offline Whistle on the Hermes host; forces the server route, no Scribe credits); any other value is `scribe` with a logged warning |
+| `RIDE_STT_ENGINE` | `scribe` (default: realtime Scribe on both routes, as before), `whistle` (offline Whistle on the Hermes host; forces the server route, no Scribe credits) or `hermes` (each finished phrase goes to the gateway as a voice message and Hermes transcribes it with its own `stt` provider; forces the server route; see *Wiring*, speech-to-text); any other value is `scribe` with a logged warning |
+| `RIDE_VOICE_MODE` | `chained` (default: wake word, speech-to-text, your agent, text-to-speech) or `live` (after the wake word the phone opens a live speech-to-speech session with `RIDE_LIVE_PROVIDER`, closed when the conversation window ends; `chained` is its fallback); `voice_mode` in plugin settings; any other value is `chained` with a logged warning |
+| `RIDE_LIVE_PROVIDER` | `elevenlabs` (default) or `openai`: who talks in `voice_mode: live`; `live_provider` in plugin settings; any other value is `elevenlabs` with a logged warning |
+| `RIDE_LIVE_MODEL` | the OpenAI realtime model for `live_provider: openai` (default empty = `gpt-realtime`; e.g. `gpt-realtime-2.1`); `live_model` in plugin settings |
+| `RIDE_ELEVENLABS_AGENT_ID` | the ElevenLabs agent for `voice_mode: live` with `live_provider: elevenlabs` (create it with `docs/elevenlabs-agent-setup.md`: one client tool `ask_hermes`, no custom LLM); `elevenlabs_agent_id` in plugin settings; empty = live is refused and the window runs chained |
+| `OPENAI_API_KEY` | only for `voice_mode: live` with `live_provider: openai`: the server mints a short-lived client secret with it for each live conversation; the key itself never reaches the phone |
 | `RIDE_STT_FALLBACK` | what a Whistle page switches to after a Whistle failure: `scribe` (default, and any value but `none`: the gated audio then goes through the host to ElevenLabs Scribe for the rest of that page load) or `none` (the page keeps hearing that recognition is down) |
 | `RIDE_WHISTLE_PYTHON` | interpreter with the `needle` package for `tools/whistle_worker.py`; default: the first word of Hermes's `stt.providers.whistle.command` when that is a file, else `python3` |
 | `RIDE_WHISTLE_WEIGHTS` | the `.cact` weights; default: `whistle.cact` next to that command's script when it exists, else empty (the `needle` package default) |
@@ -282,7 +342,8 @@ Secrets (profile-scoped, e.g. `.env` or your secret manager), then restart that 
 | `RIDE_PRICE_STT_PER_HOUR` / `RIDE_PRICE_TTS_PER_1K` | prices for the cost estimate, default `0.39` / `0.04` USD |
 | `RIDE_END_OF_TURN_S` | Scribe VAD silence before a commit, default `1.2` |
 | `RIDE_CUE_DIR` | your own cue folder (same file names as `static/cues/`: `wake_a`, `wake_b`, `thinking`, `done`, `reset`, `reset_failed` `.m4a`; a missing reset cue just plays nothing; `mute` and `unmute` are still in the server's cue map but the page no longer plays them) |
-| `RIDE_MIC_BASE_DB` | how loud a sound must be (dBFS, at standstill; more is added with speed) before the mic gate counts it; default `-38` (was -45: "mic is too damn sensitive"), -70 to -20, higher = less sensitive |
+| `RIDE_MIC_BASE_DB` | how loud a sound must be (dBFS, at standstill; more is added with speed) before the mic gate counts it; default `-38` (was -45: "mic is too damn sensitive"), -70 to -5, higher = less sensitive; the speed ceiling (`-25` by default) stays 13 dB above it |
+| `RIDE_WAKE_THRESHOLD` | the sherpa wake spotter's threshold, 0.05 to 0.9, default `0.25`; lower = wakes more easily (and falsely more often). The bare-name entries in the keywords file keep their own `#0.35` |
 | `RIDE_PLAY_BUFFER_MS` | the phone holds the first segment of each spoken reply this many ms before playing it, so the next segments are already queued and the joins do not gap; cues and clips never wait; default `250` (0 to 1000, `0` = off) |
 | `RIDE_TONE_FIRST_S` | the soft "doo, doo" while the assistant thinks starts this many seconds after the thinking cue, then every 4 to 6 s; default `1.2` (0 to 30) |
 | `RIDE_ORB_DESIGN` | the orb's look, default `simple` (the only design so far; unknown names fall back to it) |
@@ -318,6 +379,26 @@ Mount the phone, connect the headset, open the page and tap the pulsing orb **on
 permission, cue preload, mic, GPS, link, wake engine). The screen goes black. Say "Hey Hermes" (or your `wake_word`) and you hear the wake answer. Calibration learns as
 you ride (down within a minute, forward after the first accelerations and stops).
 
+
+### Live tuning
+
+Two values can be changed in small steps while you ride, with no code change and no gateway restart, so you can find
+the edge on the road: the mic gate's loud threshold (`mic_base_db`, the VAD) and the wake word's threshold
+(`wake_threshold`). Ask your agent ("VAD up", "wake up"); it runs:
+
+```
+python3 tools/ride_tune.py vad up|down|set <dB>     # up = stricter, +3 dB: ignores more wind, needs a louder voice
+python3 tools/ride_tune.py wake up|down|set <0..1>  # up = more sensitive, -0.05: wakes more easily
+python3 tools/ride_tune.py show                     # config values, overrides, values in use
+python3 tools/ride_tune.py reset                    # back to the config values
+```
+
+The tool writes `tune.json` in the plugin's data folder. The server reads it within a second, sends it to the phone
+(the gate takes a new VAD value at once; a new wake threshold loads a second spotter beside the old one, which keeps
+listening until the new one is ready) and logs a `tune` event; the phone confirms with a `tuned` event, so the ride
+log shows when each step happened. Overrides survive a restart until `reset`. A suggested method: raise the VAD until
+it starts missing you and the wake sensitivity until false wakes appear, back each off one step, then put the values
+in your config and `reset`.
 ## Wiring your own voice and model
 The principle (9 Nov 2026): Ride uses what your Hermes already has, and there is no provider choice in the
 Ride page. **Today that is only partly true.** This section says what the code does now (read in `adapter.py`:
@@ -343,8 +424,8 @@ marked *untested* has not been run with Ride.
   passed as `RideServer(..., tts=...)`; today's direct TTS is `RideCore.tts_elevenlabs`.
 
 ### 2. Speech-to-text (STT)
-- **Two engines, one setting**: `RIDE_STT_ENGINE` (or `platforms.ride.extra.stt_engine`) is `scribe` (default) or
-  `whistle`.
+- **Three engines, one setting**: `RIDE_STT_ENGINE` (or `platforms.ride.extra.stt_engine`) is `scribe` (default),
+  `whistle` or `hermes`.
   - **`scribe` (default, unchanged)**: **ElevenLabs Scribe** v2 realtime. Routes: `phone` (default; the phone
     streams to Scribe with single-use tokens the server mints) or `server` (`RIDE_STT_ROUTE=server`; the server
     relays the gated audio). `ELEVENLABS_API_KEY` is required for this engine and still required at start
@@ -386,6 +467,32 @@ marked *untested* has not been run with Ride.
     existing Scribe relay for the rest of the page load (one `stt_fallback` event): from then on its gated audio
     **does** go through your host to ElevenLabs. With `none` it keeps hearing `failed` and the page's own clip
     says recognition is down. A reload starts on Whistle again.
+  - **`hermes` (round 4)**: Ride does no speech-to-text of its own: each finished phrase goes to the gateway as an
+    ordinary inbound **voice message** and Hermes transcribes it with the `stt` provider you configured for Hermes
+    (Whistle, Whisper, or any other; switch it there and Ride follows). The page is put on the `server` route.
+    - **How a phrase is made**: exactly as for Whistle (the phone's voice activity off, then `RIDE_WHISTLE_END_S`;
+      `RIDE_MIN_PHRASE_S` applies; 28 s cap). The phrase becomes a 16 kHz mono WAV clip in Hermes's own audio cache
+      (`cache_audio_from_bytes_async`, the public gateway helper) and a `MessageEvent` of type `VOICE` with that clip
+      as its media and an empty text. Phrases that end inside the end-of-turn wait (`eot_default_s`, 1.8 s) go as one
+      message with several clips.
+    - **Sensor context**: the turn's bracketed context line (sensors, since-last-turn, ride-log path) travels as the
+      event's `channel_context`, not as a text prefix: the gateway hands it to the agent next to the transcript.
+    - **The transcript**: Ride reads it from the gateway's own transcript echo (`stt_echo_transcripts`, on by default:
+      right after it transcribed a clip the gateway sends `🎙️ "…"` through the adapter's `send()`). Ride logs it
+      (an `stt` event with `engine: hermes`, word count only), puts it in the turn record and sends it to the page as a
+      `final`; the echo is never spoken. With `stt_echo_transcripts: false` the turn still works, but Ride never sees
+      the text (the turn record's `text` stays empty).
+    - **No words, no reply**: when your provider returns no words for a clip (wind, a cough, silence), the gateway
+      echoes nothing but still runs the turn with a note asking for a resend. A reply, or its audio, for a clip turn
+      that got no transcript at all is therefore not spoken, and no fallback line plays (`dropped: empty_transcript`,
+      `empty_transcript: true` in the turn record). The model turn itself still runs (one short, unspoken turn per
+      empty clip). This needs `stt_echo_transcripts` on; with it off every reply is spoken.
+    - **Limits**: no partial text, and no text at all before the turn: the word-count and filler filters do not run
+      (the agent gets every phrase that passed the length check), the wake word carried in by the pre-roll stays in
+      the agent's transcript (Ride strips it only from its own log), and a barge-in is judged by length: a phrase of
+      at least 1 s of speech that began while the reply played stops it. The `transcript` wake engine cannot open the
+      gate (it needs text): its probe is dropped (`dropped: no_wake_check`); use the default `sherpa` wake or the
+      double tap. The transcription time of your provider is added to every turn. No Scribe seconds are counted.
 - **Not built**: **Apple native** (recognition on the phone): a phone-side engine next to `static/stt.js` would
   send the same `partial` / `committed` messages, so the server needs no change. It needs a speech-recognition API
   that iOS Brave/Bluefy/Safari expose to a web page and that keeps working with the screen black or locked (not
@@ -393,6 +500,27 @@ marked *untested* has not been run with Ride.
 - **The ElevenLabs credential with Whistle**: `ELEVENLABS_API_KEY` is still required at start (`connect()` checks
   it before anything else is built) and is still used: for the reply voice (direct TTS, or the safety net when
   Hermes's own TTS produced no audio) and for the Scribe fallback. It has not become optional.
+
+### Live voice (`voice_mode: live`, round 4)
+- **Who talks.** In `chained` mode (the default) every word you hear is your agent's reply, spoken by the TTS.
+  In `live` mode **the live provider's own model talks**: with `live_provider: openai` OpenAI's realtime model, with
+  `live_provider: elevenlabs` the ElevenLabs agent's LLM. It has one tool, `ask_hermes(request)`, and is told to
+  pass anything factual, personal, tool-shaped or about the ride to your agent and to say the answer faithfully,
+  but **it can reword your agent's answer**. If every word must be your agent's, stay on `chained`.
+- **How.** The wake word stays on the phone. After a wake the page asks the server for a live session; the server
+  mints a short-lived credential (OpenAI: an ephemeral client secret from `OPENAI_API_KEY`; ElevenLabs: a signed
+  conversation URL for `elevenlabs_agent_id` from `ELEVENLABS_API_KEY`) and the phone talks to the provider directly
+  (OpenAI over WebRTC; ElevenLabs over the agent's WebSocket, where `ask_hermes` is a *client tool* the page runs).
+  Set the ElevenLabs agent up once with `docs/elevenlabs-agent-setup.md` (its voice: your `voice_id`). Each `ask_hermes` call comes back over Ride's own
+  WebSocket and runs as an ordinary Ride turn (sensor line, same session, so history, memory and the Ride Summary
+  work); its reply text is the tool result and Ride's TTS stays silent. Sensor context goes to the live model as a
+  context update at most every 10 s, never as something you said. The session closes when the conversation window
+  ends, so live minutes are only billed while you talk.
+- **Failure.** A refused or failed credential, quota or network error: the page plays the *reconnecting* status clip
+  once and the rest of that window runs chained; the server backs off (5, 15, 60, 300 s) before it tries again.
+- **Never over this host.** Every connection to OpenAI or ElevenLabs is outbound (the phone's or the server's).
+  Ride has no route a provider could call (no Custom LLM endpoint). Approvals are still never answered by voice.
+- Wire details and the docs they come from: `docs/live-providers.md`.
 
 ### 3. The language model
 - Ride follows the Hermes profile's default model and reasoning, like any gateway chat. There is no model setting
@@ -448,10 +576,26 @@ rendered once with `tools/render_status_clips.py`.
   deleted. Exception: after a Whistle failure, with `stt_fallback: scribe` (the default), that page's gated audio
   is relayed by your host to ElevenLabs Scribe until the page is reloaded; `stt_fallback: none` rules that out.
   ElevenLabs is still used for the reply voice (next point), and `ELEVENLABS_API_KEY` is still required at start.
+- **With `stt_engine: hermes`** the gated audio (same span) goes from the phone to your Hermes host, is kept as a
+  WAV clip in Hermes's audio cache (`<hermes home>/cache/audio/`, cleaned by Hermes like any inbound voice message)
+  and is transcribed by whatever `stt` provider your Hermes uses; where it goes from there is that provider's
+  disclosure (a local model keeps it on the host, a cloud provider receives it).
+- **With `voice_mode: live` and `live_provider: openai`** the rider's audio during a live conversation (from the
+  wake word until the conversation window ends) goes from the phone straight to OpenAI (WebRTC), and OpenAI's model
+  speaks back. OpenAI also receives the live model's instructions with your `rider_name`, the sensor context line
+  (speed, heading, position at 4 decimals, lean, acceleration) at most every 10 s, and each of your agent's replies
+  it is asked to say. The server sends `OPENAI_API_KEY` only to OpenAI, to mint a short-lived client secret; the key
+  never reaches the phone, the client secret is never logged.
+- **With `voice_mode: live` and `live_provider: elevenlabs`** the rider's audio during a live conversation (same span)
+  goes from the phone straight to your ElevenLabs agent (WebSocket, 16 kHz PCM), and the agent's LLM speaks back with
+  the voice set in the agent. ElevenLabs also receives the sensor context line at most every 10 s (as contextual
+  updates) and each of your agent's replies it is asked to say, and keeps the conversation under your ElevenLabs
+  account like any agent conversation. The server uses `ELEVENLABS_API_KEY` only to mint the signed URL; the signed URL
+  is never logged.
 - **Reply text** goes to ElevenLabs TTS (Flash/Turbo **$0.04 per 1K characters**, same page) unless Hermes's own
   TTS speaks it.
 - **The server sees**: your transcribed words, VAD edges (speech on/off times), telemetry (1 Hz records with
-  position at 6 decimals, speed, heading, calibrated lean and G, events), per-minute summaries, and usage numbers.
+  position at 6 decimals, speed, heading, calibrated lean and G, events; the 30 Hz motion stream without position), per-minute summaries, and usage numbers.
 - **Location and motion data go to your model provider**: each turn's context line contains current speed,
   heading, position (4 decimals, ~10 m), lean, acceleration, the "since last turn" summary and the ride-log path;
   it is stored in the session history like any message. The agent can read the full ride log with its tools.
@@ -471,7 +615,10 @@ rendered once with `tools/render_status_clips.py`.
 - **Writes** under `<hermes home>/plugin-data/hermes-ride/`: `summaries/card-<id>.html` (the card's yes/no
   widget), `whistle/` (Whistle only: one temporary WAV per phrase, deleted after it), `logs/turns.jsonl` (turns, transcripts, dropped
   utterances, usage, ride summaries; rotated 5 MB × 3) and `rides/<ride>.jsonl` (the 1 Hz ride logs; not rotated —
-  delete old rides yourself). The phone keeps its own copy of each ride in IndexedDB.
+  delete old rides yourself), and next to each `rides/<ride>.hz30.jsonl` (round 4: the whole ride at 30 Hz in chunks
+  of up to 30 s, one per line: start time, forward/lateral G, lean, pitch and yaw rate, no position; about 2.2 MB per
+  riding hour; malformed or oversize chunks are dropped and logged as `dropped: bad_hz30`; not rotated either). The
+  phone keeps its own copy of each ride, the 30 Hz chunks included, in IndexedDB.
 - **Phone-side downloads**: the page loads only from your server (cues, clips, the wake engine and model in
   `static/vendor/`). Asset preparation (including the local build helper and upstream CMake dependency
   downloads) runs only when you explicitly run `tools/fetch_assets.sh`.
