@@ -57,8 +57,9 @@ class Push(Live):
         self.assertEqual((m['vad'], m['wake']), ({'base_db': -35.0, 'cap_db': -22.0}, {'threshold': 0.2}))   # the ceiling moves too
         (ev,) = self.log('tune')
         self.assertEqual(ev['changes'], {'mic_base_db': [-38.0, -35.0], 'wake_threshold': [0.25, 0.2]})
-        self.assertEqual(self.state()['effective'], {'mic_base_db': -35.0, 'wake_threshold': 0.2})
-        self.assertEqual(self.state()['config'], {'mic_base_db': -38.0, 'wake_threshold': 0.25})
+        # R8: vad_floor_db is a third tunable value (unchanged here, so at its config value 0)
+        self.assertEqual(self.state()['effective'], {'mic_base_db': -35.0, 'wake_threshold': 0.2, 'vad_floor_db': 0.0})
+        self.assertEqual(self.state()['config'], {'mic_base_db': -38.0, 'wake_threshold': 0.25, 'vad_floor_db': 0.0})
         await self.phone.send({'t': 'tuned', 'ok': True, 'vad_base_db': -35, 'wake_threshold': 0.2})
         for _ in range(100):
             if self.log('tuned'):

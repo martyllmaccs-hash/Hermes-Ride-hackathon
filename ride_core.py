@@ -105,6 +105,13 @@ DEFAULTS = {
     'whistle_python': 'python3', 'whistle_weights': '', 'whistle_language': '',
     'whistle_end_s': 0.9,            # silence after the VAD-off edge before the phrase is transcribed (0.3..3)
     'min_phrase_s': 0.0,             # Whistle: a clip shorter than this (whole clip, silence included) is dropped; 0 = off
+    # R7-A: engine hermes: a buffer still open when a woken gate sleeps (the window ran out while the voice stayed
+    # under the VAD bar) is transcribed when it holds more than this much audio (the wake pre-roll is 1.5 s); 0 = off
+    'sleep_keep_s': 2.5,
+    # R9: engine hermes: one dictation is cut after this many seconds (the gateway's stt provider takes a WAV clip, so the
+    # Whistle helper's 28 s limit does not apply); the rest starts the next phrase
+    'hermes_phrase_cap_s': 60.0,
+    'keep_audio_mb': 200,            # R7-E: the KEEP_AUDIO capture stops at this size of whistle/retained/; 0 = no cap
     'whistle_timeout_s': 20.0,       # one phrase: past this the helper is killed and the phrase fails
     # R4-1, stt_engine hermes: no text before the turn, so a barge-in is judged by length: a phrase of at least this
     # much speech (VAD on to off, the hangover taken off; about three words) that began while the reply played
@@ -119,7 +126,8 @@ DEFAULTS = {
     'turn_timeout_s': 900,           # safety net only: approvals can hold a turn for approvals.timeout
     'log_dir': None, 'log_max_bytes': 5_000_000, 'log_backups': 3,
     # phone-side settings, sent in hello.cfg
-    'window_s': 10, 'vad_base_db': -38.0, 'vad_k_db': 0.15, 'vad_cap_db': -25.0, 'vad_hangover_ms': 2000,
+    'window_s': 15, 'vad_base_db': -38.0, 'vad_k_db': 0.15, 'vad_cap_db': -25.0, 'vad_hangover_ms': 2000,
+    'vad_floor_db': 0.0,             # R8: > 0 = loud threshold max(base, noise floor + this) instead of the speed formula
     'vad_preroll_ms': 800, 'wake_preroll_ms': 1500, 'wake_engine': 'sherpa', 'wake_threshold': 0.25, 'wake_score': 1.0,
     'wake_refractory_ms': 2000, 'wake_load_timeout_ms': 8000,
     'wake_word': 'hey hermes',       # 10 Nov (Hermes-Ride): ride_logic.WAKE_WORDS; a personal name is config only
@@ -151,7 +159,20 @@ DEFAULTS = {
 }
 
 # R6: live-tunable settings: tune.json key -> (cfg key, low, high). tools/ride_tune.py writes the file.
-TUNE_KEYS = {'mic_base_db': ('vad_base_db', -70.0, -5.0), 'wake_threshold': ('wake_threshold', 0.05, 0.9)}
+TUNE_KEYS = {'mic_base_db': ('vad_base_db', -70.0, -5.0), 'wake_threshold': ('wake_threshold', 0.05, 0.9),
+             'vad_floor_db': ('vad_floor_db', 0.0, 20.0)}   # R8: adaptive VAD margin, 0 = off (speed formula)
+
+
+def floor_margin(v):
+    """R8: the adaptive VAD margin as every layer reads it: 0..20 dB, and NaN, junk or anything under 3 dB is 0 (off,
+    the speed formula). Shared by the adapter's setting and the live tune file; the page and the tool apply the same."""
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return 0.0
+    if v != v or v < 3.0:
+        return 0.0
+    return round(min(20.0, v), 3)
 
 CUES = {'wake': ['cues/wake_a.m4a', 'cues/wake_b.m4a'], 'thinking': 'cues/thinking.m4a',
         'done': 'cues/done.m4a', 'mute': 'cues/mute.m4a', 'unmute': 'cues/unmute.m4a',   # WP4: mute toggle cues
@@ -283,6 +304,8 @@ class RideCore:
         self.wh_first = set()        # (conn, epoch) whose first phrase already ended
         self.caps = {}
         self.gate = None           # the phone's gate state ({"t":"gate"}); 'probe' = transcript wake check pending
+        self.gl_vad, self.gl_edge = False, None   # Round 6c: the phone's VAD state and time of its last edge, for gate_log
+        self.gate_awake_at = None  # Round 6c: when the gate left sleep, for the awake_s of the next gate_log sleep row
         self.hook_ids = collections.deque(maxlen=256)   # Hermes turn_ids already bound to a ride turn (R9)
         self.gate_epoch = 0        # +1 whenever the gate enters 'sleep' (or a new phone connects); a server-route
         self.stt_epoch = None      # Scribe session belongs to the epoch it was opened in (fix round 2, R4)
@@ -354,7 +377,7 @@ class RideCore:
         return {
             'stt_route': 'server' if self.conn_stt in PHRASE_ENGINES else c['stt_route'],
             'stt_engine': self.conn_stt, 'window_s': c['window_s'],
-            'vad': {'base_db': c['vad_base_db'], 'k': c['vad_k_db'], 'cap_db': c['vad_cap_db'],
+            'vad': {'base_db': c['vad_base_db'], 'k': c['vad_k_db'], 'cap_db': c['vad_cap_db'], 'floor_db': c['vad_floor_db'],
                     'hangover_ms': c['vad_hangover_ms'], 'preroll_ms': c['vad_preroll_ms'],
                     'wake_preroll_ms': c['wake_preroll_ms']},
             'wake': {'engine': c['wake_engine'], 'threshold': c['wake_threshold'], 'score': c['wake_score'],
@@ -388,6 +411,7 @@ class RideCore:
         self.conn_stt = self.stt_engine
         self.route = 'server' if self.conn_stt in PHRASE_ENGINES else self.cfg['stt_route']
         self.caps, self.gate = {}, None
+        self.gl_vad, self.gl_edge, self.gate_awake_at = False, None, None   # Round 6c: a new phone starts a new timeline
         self.mic_events = 0
         self.live_open = None
         self._whistle_drop()
@@ -518,12 +542,13 @@ class RideCore:
                 turn.played.set()
         elif t == 'tuned':         # R6: the page applied a live tuning change (or could not rebuild the spotter)
             rec = {'event': 'tuned', 'ok': d.get('ok') is True, 'at': rl.now()}
-            for k in ('vad_base_db', 'wake_threshold'):
+            for k in ('vad_base_db', 'wake_threshold', 'vad_floor_db'):   # R8: the floor margin in use too
                 v = d.get(k)
                 rec[k] = v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
             self.turns.write(rec)
         elif t == 'gate':          # AUD-V2-06: the server route needs the probe state for the wake handshake
-            self.set_gate(str(d.get('s') or '')[:12])
+            self._gate_log(str(d.get('s') or '')[:12], d.get('db'))
+            self.set_gate(str(d.get('s') or '')[:12], why=str(d.get('why') or '')[:12] or None)
         elif t == 'play_error':    # AUD-V2-04: the phone could not play this reply's audio (after one retry)
             turn = self.audio_turn
             if turn and turn.id == d.get('turn'):
@@ -559,6 +584,11 @@ class RideCore:
             if self.conn_stt == 'whistle':
                 self._spawn(self._whistle_prestart())
         else:
+            if t == 'vad':       # Round 6c: tracked here, on the synchronous side, so it lines up with gate changes
+                on = d.get('s') == 1
+                self.gl_vad, self.gl_edge = on, time.monotonic()
+                self.turns.write({'event': 'gate_log', 'kind': 'vad', 'vad': 1 if on else 0,
+                                  'gate': self.gate, 'at': rl.now()})
             self._spawn(self.on_client_async(d, cid))
 
     def _spawn(self, coro):
@@ -902,7 +932,7 @@ class RideCore:
         return wh
 
     def _whistle_audio(self, pcm, cid):
-        """Gated PCM of the current epoch: buffered for one phrase (28 s at most), sent to the helper after the VAD
+        """Gated PCM of the current epoch: buffered for one phrase (28 s at most on Whistle, hermes_phrase_cap_s on the Hermes engine), sent to the helper after the VAD
         has been off for whistle_end_s. Silence before the first word is kept to half a second of onset."""
         wh = self._whistle_open(cid)
         if wh is None:
@@ -910,7 +940,7 @@ class RideCore:
         wh['pcm'].extend(pcm)
         if not wh['first'] and not wh['speech'] and wh['vad_off'] is None and len(wh['pcm']) > 16000:
             del wh['pcm'][:-16000]                   # silence before the first word: half a second of onset at most
-        cap = WHISTLE_CAP_S * 32000
+        cap = int((self.cfg.get('hermes_phrase_cap_s', 60.0) if self.conn_stt == 'hermes' else WHISTLE_CAP_S) * 16000) * 2   # whole samples
         if len(wh['pcm']) > cap:
             rest = wh['pcm'][cap:]
             del wh['pcm'][cap:]
@@ -963,27 +993,64 @@ class RideCore:
         finally:
             self.wh_watch = None
 
-    def _whistle_cut(self, wh, why, stale=False):
-        """Take the buffer out of play; transcribe it unless it carries no speech at all."""
+    def _retain(self, pcm, name):
+        """R7-E: with the local KEEP_AUDIO switch (whistle/KEEP_AUDIO beside the logs, checked per phrase so removing
+        it stops capture at once) keep this Hermes-engine buffer as a WAV in whistle/retained/. Never breaks STT."""
+        base = os.path.dirname(self.cfg['log_dir']) if self.cfg.get('log_dir') else None
+        if not base or not pcm:
+            return
+        scratch = os.path.join(base, 'whistle')
+        try:
+            if not os.path.isfile(os.path.join(scratch, 'KEEP_AUDIO')):
+                return
+            retained = os.path.join(scratch, 'retained')
+            os.makedirs(retained, mode=0o700, exist_ok=True)
+            cap = float(self.cfg.get('keep_audio_mb') or 0) * 1e6
+            if cap > 0 and sum(e.stat().st_size for e in os.scandir(retained) if e.is_file()) >= cap:
+                if not getattr(self, '_retain_full', False):
+                    self._retain_full = True
+                    log.warning('hermes stt: retained audio is at its %.0f MB cap; not keeping more', cap / 1e6)
+                return
+            self._retain_n = getattr(self, '_retain_n', 0) + 1
+            stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
+            path = os.path.join(retained, f'{stamp}-{self._retain_n:04d}-{name}.wav')
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, 'wb') as f:
+                f.write(rl.pcm_to_wav(pcm))
+        except OSError as e:
+            log.warning('hermes stt: audio retention failed: %s', type(e).__name__)
+
+    def _whistle_cut(self, wh, why, stale=False, kept=False):
+        """Take the buffer out of play; transcribe it unless it carries no speech at all. ``kept`` (R7-A): a woken
+        gate went to sleep on this buffer and it is long enough to hold words: transcribe it all the same."""
         if self.wh is wh:
             self.wh = None
+        hermes = self.conn_stt == 'hermes'
+        levels = rl.pcm_levels(wh['pcm']) if wh['pcm'] else {}
         if stale:
             if wh['pcm']:
                 self.turns.write({'event': 'dropped', 'reason': 'stale_gate', 'audio_s': round(len(wh['pcm']) / 32000, 2),
-                                  'cut': why, 'at': rl.now()})
+                                  'cut': why, **levels, 'at': rl.now()})
+                if hermes:
+                    self._retain(wh['pcm'], f'hermes-dropped-{why}')
             return
-        if not wh['pcm'] or not (wh['speech'] or wh['first']):
+        if not kept and (not wh['pcm'] or not (wh['speech'] or wh['first'])):
             return                                   # no speech of its own and not the first buffer: silence
         self.wh_first.add((wh['conn'], wh['epoch']))
         min_s = float(self.cfg.get('min_phrase_s') or 0)
         audio_s = round(len(wh['pcm']) / 32000, 2)
         if min_s > 0 and audio_s < min_s:
             self.turns.write({'event': 'dropped', 'reason': 'too_short_audio', 'audio_s': audio_s, 'min_s': min_s,
-                              'cut': why, 'at': rl.now()})
+                              'cut': why, **levels, 'at': rl.now()})
+            if hermes:
+                self._retain(wh['pcm'], f'hermes-dropped-{why}')
             return
         job = {'conn': wh['conn'], 'epoch': wh['epoch'], 'pcm': bytes(wh['pcm']), 'vad_on': wh['vad_on'],
-               'vad_off': wh['vad_off'], 'cut': why}
-        if self.conn_stt == 'hermes':
+               'vad_off': wh['vad_off'], 'cut': why, 'kept': kept}
+        if hermes:
+            self.turns.write({'event': 'clip', 'engine': 'hermes', 'cut': why, 'audio_s': audio_s, **levels,
+                              'at': rl.now()})
+            self._retain(wh['pcm'], f'hermes-{why}')
             start = wh.get('on_m') or wh.get('opened_m') or time.monotonic()
             end = wh['vad_off'] if wh['vad_off'] is not None else time.monotonic()
             job['speech_s'] = round(max(0.0, end - start - self.cfg['vad_hangover_ms'] / 1000.0), 2)
@@ -1102,6 +1169,24 @@ class RideCore:
             return True
         return p is not None and p > max(since, self.vad_on_at or 0.0) and now - p < 2.0
 
+    def _gate_log(self, to, db=None):
+        """Round 6c: one ``gate_log`` row per gate change, so a sleep can be lined up with the speech around it. Only
+        timings, the state names and the phone's optional mic level are written, never any words."""
+        if not to or to == self.gate:
+            return
+        now = time.monotonic()
+        last = self.gl_edge                    # the last VAD edge the phone sent (self.vad lags: on_vad runs as a task)
+        rec = {'event': 'gate_log', 'kind': 'gate', 'from': self.gate, 'to': to, 'at': rl.now(),
+               'vad_on': self.gl_vad, 'since_vad_s': round(now - last, 2) if last is not None else None}
+        if to == 'sleep':
+            rec['awake_s'] = round(now - self.gate_awake_at, 2) if self.gate_awake_at is not None else 0.0
+            self.gate_awake_at = None
+        elif self.gate in (None, 'sleep'):
+            self.gate_awake_at = now          # leaving sleep: the awake clock starts (probe counts: it is a wake check)
+        if isinstance(db, (int, float)) and not isinstance(db, bool) and -200 <= db <= 20:
+            rec['db'] = round(float(db), 1)
+        self.turns.write(rec)
+
     async def on_vad(self, s, cid=None):
         if cid is not None and cid != self.conn:
             return
@@ -1126,7 +1211,7 @@ class RideCore:
                     wh['speech'] = wh['speech'] or bool(wh['pcm'])
                     wh['vad_off'] = now
 
-    def set_gate(self, s):
+    def set_gate(self, s, why=None):
         """Fix round 2 (R4 / AUD-V2-06): entering 'sleep' starts a new gate epoch. On the server route the Scribe
         session of the old epoch is closed and anything it still delivers is dropped (on_final/on_partial compare
         the session's epoch), so a late final after a wake miss, a probe timeout or the window's end can never
@@ -1137,7 +1222,13 @@ class RideCore:
             self.stt_pending = []
             self.vad, self.vad_on_at, self.vad_off_at = 0, None, None      # the phone's next speech starts a new run
             if self.wh is not None:
-                self._whistle_cut(self.wh, 'gate_sleep', stale=True)
+                wh, keep_s = self.wh, float(self.cfg.get('sleep_keep_s') or 0)
+                # only the page's window timer (why 'window'): MUTE and Stop promise nothing leaves the phone
+                if (keep_s > 0 and why == 'window' and old in ('awake', 'window') and self.conn_stt == 'hermes'
+                        and wh['conn'] == self.conn and len(wh['pcm']) / 32000 > keep_s):
+                    self._whistle_cut(wh, 'gate_sleep', kept=True)       # R7-A: woken, and long enough for words
+                else:
+                    self._whistle_cut(wh, 'gate_sleep', stale=True)
             sws = self.stt_ws
             if self.route == 'server' and sws is not None and not sws.closed:
                 asyncio.ensure_future(sws.close())   # not awaited: this may run inside that session's reader
@@ -1253,11 +1344,12 @@ class RideCore:
         The transcript comes back later from the gateway's echo (``hermes_transcript``)."""
         audio_s = round(len(job['pcm']) / 32000, 2)
         conn, t_final = job['conn'], rl.now()
-        if conn != self.conn or self.stale_stt(job['epoch']):
+        if conn != self.conn or (self.stale_stt(job['epoch']) and not job.get('kept')):
             self.turns.write({'event': 'dropped', 'reason': 'stale_gate', 'engine': 'hermes', 'audio_s': audio_s,
                               'at': t_final})
             return
-        if self.gate == 'probe':                  # transcript wake engine: only text could open the gate
+        if self.gate == 'probe' and not job.get('kept'):   # transcript wake engine: only text could open the gate
+            # (a kept clip was already woken; a new probe the page started since then is the rider's own)
             self.set_gate('sleep')
             self.turns.write({'event': 'dropped', 'reason': 'no_wake_check', 'engine': 'hermes', 'audio_s': audio_s,
                               'at': t_final})
@@ -1265,8 +1357,11 @@ class RideCore:
             return
         if self.resetting is not None:
             self.turns.write({'event': 'dropped', 'reason': 'resetting', 'engine': 'hermes', 'audio_s': audio_s,
-                              'at': t_final})
+                              'at': t_final, **({'kept': True} if job.get('kept') else {})})
             return
+        if job.get('kept'):                       # R7-A: logged only once it really goes to STT
+            self.turns.write({'event': 'sleep_kept', 'engine': 'hermes', 'audio_s': audio_s,
+                              **rl.pcm_levels(job['pcm']), 'at': t_final})
         turn = self.audio_turn
         if (turn is not None and turn.play_start is not None and job['start_at'] >= turn.play_start - 0.2
                 and job['speech_s'] >= float(self.cfg['hermes_barge_s'])):
@@ -1652,6 +1747,8 @@ class RideCore:
             v = over.get(k)
             v = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v else self.tune_conf[k]
             v = round(max(lo, min(hi, v)), 3)
+            if k == 'vad_floor_db':
+                v = floor_margin(v)                     # R8: under 3 dB is off
             if v != self.cfg[c]:
                 changes[k] = [self.cfg[c], v]
                 self.cfg[c] = v
@@ -1688,6 +1785,8 @@ class RideCore:
             msg = {'t': 'tune'}
             if 'mic_base_db' in changes:
                 msg['vad'] = {'base_db': self.cfg['vad_base_db'], 'cap_db': self.cfg['vad_cap_db']}
+            if 'vad_floor_db' in changes:   # R8: alone, or beside a new base
+                msg['vad'] = {**msg.get('vad', {}), 'floor_db': self.cfg['vad_floor_db']}
             if 'wake_threshold' in changes:
                 msg['wake'] = {'threshold': self.cfg['wake_threshold']}
             if self.ws is not None and not self.ws.closed:
@@ -1891,7 +1990,7 @@ class RideCore:
     def internal_notice(self, kind, text):
         """R3-1: a Hermes status line or background-review summary for the ride chat: never spoken, never part of a
         turn's reply; logged by kind and word count only (no text: it may quote memory or skill content)."""
-        self.turns.write({'event': 'internal_notice', 'kind': kind if kind in ('status', 'review') else 'other',
+        self.turns.write({'event': 'internal_notice', 'kind': kind if kind in ('status', 'review', 'cron') else 'other',
                           'turn': self.active.id if self.active is not None else None,
                           'words': rl.count_words(text or ''), 'at': rl.now()})
 

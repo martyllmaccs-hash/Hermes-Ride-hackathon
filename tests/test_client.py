@@ -65,6 +65,9 @@ class Page(unittest.TestCase):
     def test_page_live_tuning(self):              # R6: {t:'tune'} re-configures the gate, rebuilds the spotter
         self.check('page_tune_test.js', 11)
 
+    def test_page_gate_reports_the_mic_level(self):   # R6c: {t:'gate', s, db} so the server's gate_log can tell a cut
+        self.check('page_gate_db_test.js', 5)
+
     def test_page_server_route(self):             # index.html on stt_route=server: PCM backlog, wake handshake
         self.check('page_server_test.js', 15)
 
@@ -114,6 +117,13 @@ class Page(unittest.TestCase):
 
     def test_page_background(self):               # Fix B: mic back after the home screen; Tap overlay as the fallback
         self.check('page_background_test.js', 48)
+
+    def test_gate_floor(self):                    # R8: adaptive VAD (noise floor + margin) and the per-second levels
+        self.check('gate_floor_test.js', 30)
+        self.check('gate_window_talk_test.js', 17)
+
+    def test_page_vad_floor(self):                # R8: floor_db from hello and live tune; mic levels in the 1 Hz record
+        self.check('page_vad_floor_test.js', 8)
 
 
 class Keywords(unittest.TestCase):

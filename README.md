@@ -21,7 +21,7 @@ parked: a restart drops the Ride connection. Full list with ranges: the settings
 | Ask for | Key | Default |
 |---|---|---|
 | another wake word | `wake_word` | `hey hermes` (also `hey lana`) |
-| a longer or shorter follow-up window after an answer | `window_s` | `10` s |
+| a longer or shorter follow-up window after an answer | `window_s` | `15` s |
 | how the agent names you | `rider_name` | "the rider" |
 | a different reply voice or voice model | `voice_id`, `tts_model` | from Hermes's `tts.elevenlabs` settings |
 | free, offline speech-to-text on your server instead of ElevenLabs Scribe | `stt_engine: whistle` | `scribe` |
@@ -34,7 +34,8 @@ parked: a restart drops the Ride connection. Full list with ranges: the settings
 | drop very short Whistle clips (phantom "Thank you" phrases) | `min_phrase_s` | `0` (off); `3.2` drops clips under 3.2 s, silence included |
 | a less (or more) sensitive mic | `mic_base_db` (higher = less sensitive) | `-38` dBFS |
 | a wake word that wakes more (or less) easily | `wake_threshold` (lower = wakes more easily, more false wakes) | `0.25` |
-| change those two mid-ride, by voice, with no restart ("VAD up", "wake up") | `tools/ride_tune.py` (see *Live tuning*) | no overrides |
+| a mic gate that follows the wind instead of the speed (loud = noise floor + this margin, never above the speed ceiling) | `vad_floor_db` (3 to 20 dB; under 3 = off) | `0` (off: the speed rule) |
+| change those three mid-ride, by voice, with no restart ("VAD up", "wake up", "floor up") | `tools/ride_tune.py` (see *Live tuning*) | no overrides |
 | quieter or louder cues and status clips | `cue_gain` | `0.5` |
 | when the "doo, doo" thinking tone starts | `tone_first_s` | `1.2` s |
 | a slower or faster double tap to wake | `double_tap_ms` | `350` ms |
@@ -55,7 +56,7 @@ edges and telemetry, not your audio.
  mic ─► AudioWorklet 20 ms frames ─► energy VAD (threshold rises with speed) ─► gate                   │
           │                              sleep: nothing leaves the phone                              │
           └─► wake word "Hey Hermes" (sherpa-onnx WASM, in a Worker) ─► wake cue plays at once ─► awake│
-                awake / 10 s conversation window: ─► ElevenLabs Scribe realtime, DIRECT (single-use token) │
+                awake / 15 s conversation window: ─► ElevenLabs Scribe realtime, DIRECT (single-use token) │
  cues + status clips (Cache Storage), orb states, telemetry (calibration, lean, G, events, IndexedDB)   │
  └──────────────── WS: text, VAD edges, telemetry batches every 30 s ▲ binary reply audio ──────────────┘
                                    ▼                                 │
@@ -136,7 +137,7 @@ edges and telemetry, not your audio.
   `summary_prompt: false` (`RIDE_SUMMARY_PROMPT`). What *Yes* produces: see *Ride Summary* below.
 - **Setup screens** (WP7): one tap on the pulsing orb starts everything (audio, mic, motion, GPS, link), no
   instruction text; the key form for a new browser shows the same orb above it.
-- **Conversation window**: after an answer the mic stays open for 10 s (longer while you are still speaking), so follow-ups need no wake word. While Lana is thinking the page plays a soft repeating "doo, doo" (the Hermes voice-mode "thinking" blubs): first one `tone_first_s` (default 1.2 s, `RIDE_TONE_FIRST_S`, 0 to 30) after the thinking cue, so a quick answer never hears it, then one every 4 to 6 s until the reply starts (no spoken "still working", no separate extended state).
+- **Conversation window**: after an answer the mic stays open for 15 s (longer while you are still speaking), so follow-ups need no wake word. While Lana is thinking the page plays a soft repeating "doo, doo" (the Hermes voice-mode "thinking" blubs): first one `tone_first_s` (default 1.2 s, `RIDE_TONE_FIRST_S`, 0 to 30) after the thinking cue, so a quick answer never hears it, then one every 4 to 6 s until the reply starts (no spoken "still working", no separate extended state).
 - **Turn-taking**: adaptive end of turn (1.2 s after a question, 1.8 s after a full stop, 3.5 s when you stop
   mid-sentence; counted from the end of your speech); a reply that becomes ready while you're still talking is
   held, and if you said more it is **discarded** and everything you said is answered in one turn; filler-only
@@ -338,12 +339,16 @@ Secrets (profile-scoped, e.g. `.env` or your secret manager), then restart that 
 | `RIDE_KEYTERMS` | e.g. `Hermes`; off by default (Scribe keyterms cost +20 %) |
 | `RIDE_VAD_HANGOVER_MS` | quiet time before the phone sends VAD-off; default `2000` ms (was `600`), range 0–5000; `vad_hangover_ms` in plugin settings; Whistle adds its separate 0.9 s phrase-end wait |
 | `RIDE_MIN_PHRASE_S` | Whistle only: a finished phrase whose whole clip (pre-roll, speech and trailing silence) is shorter than this many seconds is dropped before transcription and logged as `dropped: too_short_audio`; default `0` = off, range 0–10; `min_phrase_s` in plugin settings. Real short commands are dropped too |
-| `RIDE_WINDOW_S` | conversation window after an answer, default `10` (speech in progress keeps it open: VAD speech or a Scribe partial in the last 1.5 s) |
+| `RIDE_SLEEP_KEEP_S` | `stt_engine: hermes` only: when the conversation window runs out right after a wake word while the rider's voice stayed under the VAD bar (likely at speed), the buffered audio is transcribed instead of thrown away if it holds more than this many seconds; default `2.5`, range 0–10, `0` = off; `sleep_keep_s` in plugin settings. Only the window timer counts: MUTE and Stop always drop the audio. The follow-up window after a reply is not covered yet |
+| `RIDE_HERMES_PHRASE_CAP_S` | `stt_engine: hermes` only: the longest single dictation in seconds before it is cut and sent; the rest of the speech starts the next phrase. Default `60`, range 10–300; `hermes_phrase_cap_s` in plugin settings. The Whistle engine keeps its own 28 s limit (the helper takes at most 30 s of audio) |
+| `RIDE_KEEP_AUDIO_MB` | with the local `whistle/KEEP_AUDIO` switch file present (off unless you create it), phrase clips are kept as WAVs in `whistle/retained/` for tuning; capture stops at this many MB, default `200`, `0` = no cap |
+| `RIDE_WINDOW_S` | conversation window after an answer, default `15` (speech in progress keeps it open: VAD speech or a Scribe partial in the last 1.5 s) |
 | `RIDE_PRICE_STT_PER_HOUR` / `RIDE_PRICE_TTS_PER_1K` | prices for the cost estimate, default `0.39` / `0.04` USD |
 | `RIDE_END_OF_TURN_S` | Scribe VAD silence before a commit, default `1.2` |
 | `RIDE_CUE_DIR` | your own cue folder (same file names as `static/cues/`: `wake_a`, `wake_b`, `thinking`, `done`, `reset`, `reset_failed` `.m4a`; a missing reset cue just plays nothing; `mute` and `unmute` are still in the server's cue map but the page no longer plays them) |
 | `RIDE_MIC_BASE_DB` | how loud a sound must be (dBFS, at standstill; more is added with speed) before the mic gate counts it; default `-38` (was -45: "mic is too damn sensitive"), -70 to -5, higher = less sensitive; the speed ceiling (`-25` by default) stays 13 dB above it |
 | `RIDE_WAKE_THRESHOLD` | the sherpa wake spotter's threshold, 0.05 to 0.9, default `0.25`; lower = wakes more easily (and falsely more often). The bare-name entries in the keywords file keep their own `#0.35` |
+| `RIDE_VAD_FLOOR_DB` | adaptive mic gate: the loud threshold is the noise floor (a low percentile of the last 3 s) plus this many dB, never below `RIDE_MIC_BASE_DB` and never above the speed ceiling, instead of rising with speed. 3 to 20; default `0` (off, the speed rule); under 3 is off |
 | `RIDE_PLAY_BUFFER_MS` | the phone holds the first segment of each spoken reply this many ms before playing it, so the next segments are already queued and the joins do not gap; cues and clips never wait; default `250` (0 to 1000, `0` = off) |
 | `RIDE_TONE_FIRST_S` | the soft "doo, doo" while the assistant thinks starts this many seconds after the thinking cue, then every 4 to 6 s; default `1.2` (0 to 30) |
 | `RIDE_ORB_DESIGN` | the orb's look, default `simple` (the only design so far; unknown names fall back to it) |
@@ -382,13 +387,15 @@ you ride (down within a minute, forward after the first accelerations and stops)
 
 ### Live tuning
 
-Two values can be changed in small steps while you ride, with no code change and no gateway restart, so you can find
-the edge on the road: the mic gate's loud threshold (`mic_base_db`, the VAD) and the wake word's threshold
-(`wake_threshold`). Ask your agent ("VAD up", "wake up"); it runs:
+Three values can be changed in small steps while you ride, with no code change and no gateway restart, so you can find
+the edge on the road: the mic gate's loud threshold (`mic_base_db`, the VAD), the wake word's threshold
+(`wake_threshold`) and the adaptive gate's margin (`vad_floor_db`). Ask your agent ("VAD up", "wake up", "floor up");
+it runs:
 
 ```
 python3 tools/ride_tune.py vad up|down|set <dB>     # up = stricter, +3 dB: ignores more wind, needs a louder voice
 python3 tools/ride_tune.py wake up|down|set <0..1>  # up = more sensitive, -0.05: wakes more easily
+python3 tools/ride_tune.py floor up|down|set <dB>|off  # adaptive gate: the first up switches it on at 6 dB; up = stricter
 python3 tools/ride_tune.py show                     # config values, overrides, values in use
 python3 tools/ride_tune.py reset                    # back to the config values
 ```
@@ -506,7 +513,9 @@ marked *untested* has not been run with Ride.
   In `live` mode **the live provider's own model talks**: with `live_provider: openai` OpenAI's realtime model, with
   `live_provider: elevenlabs` the ElevenLabs agent's LLM. It has one tool, `ask_hermes(request)`, and is told to
   pass anything factual, personal, tool-shaped or about the ride to your agent and to say the answer faithfully,
-  but **it can reword your agent's answer**. If every word must be your agent's, stay on `chained`.
+  but **it can reword your agent's answer**. It also writes the requests your agent receives: what Hermes gets as
+  your turn is the live model's `ask_hermes` wording, not your own words. If every word must be your agent's (and
+  every request yours), stay on `chained`.
 - **How.** The wake word stays on the phone. After a wake the page asks the server for a live session; the server
   mints a short-lived credential (OpenAI: an ephemeral client secret from `OPENAI_API_KEY`; ElevenLabs: a signed
   conversation URL for `elevenlabs_agent_id` from `ELEVENLABS_API_KEY`) and the phone talks to the provider directly
@@ -560,7 +569,7 @@ rendered once with `tools/render_status_clips.py`.
 
 ## Disclosures (catalog rule 13)
 - **Audio goes from the phone to ElevenLabs directly** (`api.elevenlabs.io`, default `stt_route=phone`), and only
-  while the gate is open: from the wake word (with 1.5 s before it) until the 10 s conversation window ends. While
+  while the gate is open: from the wake word (with 1.5 s before it) until the 15 s conversation window ends. While
   asleep nothing is sent.
 - **Mic state and MUTE**: the page tracks whether audio can leave the phone (gate or Scribe session open), the mic
   is captured for the on-phone wake word only (nothing leaves), or it is muted; the on-screen dot is hidden on the

@@ -77,8 +77,8 @@ class HermesBase(unittest.IsolatedAsyncioTestCase):
     async def vad(self, s):
         await self.phone.send({'t': 'vad', 's': s})
 
-    async def gate(self, s):
-        await self.phone.send({'t': 'gate', 's': s})
+    async def gate(self, s, why=None):
+        await self.phone.send({'t': 'gate', 's': s, **({'why': why} if why else {})})
 
     async def wake_and_say(self, speech_frames=10):
         await self.gate('awake')
@@ -124,6 +124,23 @@ class Clips(HermesBase):
         self.assertIn('Sensors', meta['context'])
         self.assertTrue(meta['context'].endswith(']'))
         self.assertEqual(self.fake.sessions, 0)
+
+    async def test_a_long_dictation_is_not_cut_at_the_whistle_28_s_cap(self):
+        # R9 (issue 3, 1 Dec): the 28 s cap is the Whistle helper's 30 s audio limit; the Hermes engine sends a WAV to
+        # the gateway's own stt provider, so it has its own (longer) cap. 8 clips on the Hermes engine were cut at 28 s.
+        await self.gate('awake')
+        await self.vad(1)
+        await self.frames(290)                               # 29 s with the VAD on
+        await self.until(lambda: self.core.wh is not None and len(self.core.wh['pcm']) >= 29 * SEC)
+        self.assertEqual([r for r in self.log('clip') if r.get('cut') == 'cap'], [])
+
+    async def test_the_hermes_phrase_cap_is_a_setting_and_cuts_there(self):
+        self.core.cfg['hermes_phrase_cap_s'] = 5.0
+        await self.gate('awake')
+        await self.vad(1)
+        await self.frames(60)                                # 6 s with the VAD on
+        await self.until(lambda: [r for r in self.log('clip') if r.get('cut') == 'cap'])
+        self.assertEqual([r['audio_s'] for r in self.log('clip') if r.get('cut') == 'cap'], [5.0])
 
     async def test_the_echoed_transcript_is_logged_shown_as_final_and_the_wake_word_stripped(self):
         await self.wake_and_say(10)
@@ -173,6 +190,124 @@ class MinPhrase(HermesBase):
         await self.until(lambda: any(r.get('reason') == 'too_short_audio' for r in self.log('dropped')))
         await asyncio.sleep(0.2)
         self.assertEqual(self.agent.turns, [])
+
+
+class SleepKeep(HermesBase):
+    """R7-A (the rider's 30 Nov ride): at 40-78 km/h the VAD bar sat at -9 to -6 dB, the rider's voice never crossed
+    it, so no VAD edge came, the window closed 10 s after the wake and the whole buffer (11.5 s, the rider talking)
+    was dropped as stale_gate. Now a buffer still open when a woken gate goes to sleep is transcribed if it holds more
+    than sleep_keep_s of audio; shorter ones (the wake pre-roll alone) are dropped as before."""
+    transcripts = ['what is the weather like at home']
+
+    async def test_a_window_that_closes_on_unheard_speech_is_still_transcribed(self):
+        await self.gate('awake')
+        await self.frames(40)                                # 4 s, no VAD edge at all (voice under the bar)
+        await self.gate('sleep', 'window')                   # the page's window timer put it to sleep
+        await self.phone.wait({'t': 'reply', 'turn': 1})
+        ((turn, text, meta),) = self.agent.turns
+        self.assertEqual(len(meta['audio']), 1)
+        with wave.open(io.BytesIO(meta['audio'][0])) as w:
+            self.assertEqual(w.getnframes() * 2, 40 * 3200)
+        (k,) = self.log('sleep_kept')
+        self.assertEqual((k['engine'], k['audio_s']), ('hermes', 4.0))
+        self.assertEqual([r for r in self.log('dropped') if r.get('reason') == 'stale_gate'], [])
+
+    async def test_the_wake_pre_roll_alone_is_still_dropped(self):
+        await self.gate('awake')
+        await self.frames(15)                                # 1.5 s: the wake word's pre-roll, nothing after it
+        await self.gate('sleep', 'window')
+        await self.until(lambda: [r for r in self.log('dropped') if r.get('reason') == 'stale_gate'])
+        await asyncio.sleep(0.3)
+        self.assertEqual(self.agent.turns, [])
+        self.assertEqual(self.log('sleep_kept'), [])
+
+    async def test_mute_or_stop_never_sends_the_buffer(self):   # review blocker: MUTE promises nothing leaves the phone
+        for why in (None, 'mute', 'stop'):
+            await self.gate('awake')
+            await self.frames(40)
+            await self.gate('sleep', why)
+            await asyncio.sleep(0.3)
+        self.assertEqual(self.agent.turns, [])
+        self.assertEqual(self.log('sleep_kept'), [])
+
+    async def test_sleep_keep_s_zero_turns_it_off(self):
+        self.core.cfg['sleep_keep_s'] = 0
+        await self.gate('awake')
+        await self.frames(40)
+        await self.gate('sleep', 'window')
+        await asyncio.sleep(0.4)
+        self.assertEqual(self.agent.turns, [])
+
+    async def test_a_probe_that_sleeps_is_never_kept(self):  # transcript wake engine: no wake check, no turn
+        await self.gate('probe')
+        await self.frames(40)
+        await self.gate('sleep', 'window')
+        await asyncio.sleep(0.4)
+        self.assertEqual(self.agent.turns, [])
+        self.assertEqual(self.log('sleep_kept'), [])
+
+
+class ClipLevels(HermesBase):
+    """R7-E: every phrase buffer's level is logged (dB of its 20 ms frames: median, 90th percentile, peak), sent or
+    dropped, so a VAD step can be chosen from the rider's own voice; with the local KEEP_AUDIO switch the Hermes
+    engine keeps the WAVs in whistle/retained/ too (the Whistle engine already did), dropped ones included."""
+    transcripts = ['how fast am I going']
+
+    async def test_retained_files_are_private_and_capped(self):
+        os.makedirs(os.path.join(self.tmp, 'whistle'), exist_ok=True)
+        open(os.path.join(self.tmp, 'whistle', 'KEEP_AUDIO'), 'w').close()
+        await self.wake_and_say(10)
+        await self.phone.wait({'t': 'reply', 'turn': 1})
+        await self.until(lambda: self.retained())
+        d = os.path.join(self.tmp, 'whistle', 'retained')
+        self.assertEqual(os.stat(d).st_mode & 0o777, 0o700)
+        self.assertEqual({os.stat(os.path.join(d, f)).st_mode & 0o777 for f in self.retained()}, {0o600})
+        n = len(self.retained())
+        self.core.cfg['keep_audio_mb'] = 0.000001             # already over the cap: nothing more is kept
+        await self.gate('sleep')
+        await self.wake_and_say(10)
+        await asyncio.sleep(0.5)
+        self.assertEqual(len(self.retained()), n)
+
+    def retained(self):
+        d = os.path.join(self.tmp, 'whistle', 'retained')
+        return sorted(os.listdir(d)) if os.path.isdir(d) else []
+
+    async def test_levels_are_logged_for_a_sent_clip_and_a_dropped_one(self):
+        await self.wake_and_say(10)
+        await self.phone.wait({'t': 'reply', 'turn': 1})
+        await self.until(lambda: self.log('clip'))
+        (c,) = self.log('clip')
+        self.assertEqual((c['engine'], c['cut'], c['audio_s']), ('hermes', 'vad_end', 2.5))
+        for key in ('db_p50', 'db_p90', 'peak_db'):
+            self.assertIsInstance(c[key], float)
+        self.assertLessEqual(c['db_p50'], c['db_p90'])
+        self.assertLessEqual(c['db_p90'], c['peak_db'])
+        await self.gate('sleep')
+        await self.gate('awake')
+        await self.frames(15)
+        await self.gate('sleep')
+        await self.until(lambda: [r for r in self.log('dropped') if r.get('reason') == 'stale_gate'])
+        (d,) = [r for r in self.log('dropped') if r.get('reason') == 'stale_gate']
+        self.assertIn('db_p90', d)
+        self.assertEqual(self.retained(), [])                # no KEEP_AUDIO switch: nothing kept on disk
+
+    async def test_keep_audio_retains_sent_and_dropped_clips(self):
+        os.makedirs(os.path.join(self.tmp, 'whistle'), exist_ok=True)
+        open(os.path.join(self.tmp, 'whistle', 'KEEP_AUDIO'), 'w').close()
+        await self.wake_and_say(10)
+        await self.phone.wait({'t': 'reply', 'turn': 1})
+        await self.gate('sleep')
+        await self.gate('awake')
+        await self.frames(15)
+        await self.gate('sleep')
+        await self.until(lambda: len(self.retained()) == 2)
+        names = self.retained()
+        self.assertTrue(any(n.endswith('-hermes-vad_end.wav') for n in names), names)
+        self.assertTrue(any(n.endswith('-hermes-dropped-gate_sleep.wav') for n in names), names)
+        for n in names:
+            with wave.open(os.path.join(self.tmp, 'whistle', 'retained', n)) as w:
+                self.assertEqual((w.getframerate(), w.getnchannels()), (16000, 1))
 
 
 class BargeIn(HermesBase):

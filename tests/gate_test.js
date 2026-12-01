@@ -95,6 +95,9 @@ for (const engine of ['transcript', 'sherpa']) {
   eq('4 still open at 29.98 s', r.g.isOpen(), true);
   r.run(1, () => silence());
   eq('4 closed at 30 s', [r.g.isOpen(), r.g.state(), r.kinds().slice(-2)], [false, 'sleep', ['close', 'state']]);
+  eq('4 R7-A: the window timer says why it slept', r.ev[r.ev.length - 1].why, 'window');
+  { const m = rig({engine: 'sherpa'}); m.g.wake(); m.run(20, () => tone(-20)); m.g.sleep();   // MUTE / Stop
+    eq('4 R7-A: a sleep() from outside carries no why', [m.g.state(), 'why' in m.ev[m.ev.length - 1]], ['sleep', false]); }
   const r2 = rig({engine: 'sherpa', window_s: 30});
   r2.g.wake(); r2.g.setSpeaking(true); r2.g.setSpeaking(false);
   r2.run(1000, () => silence());               // 20 s
@@ -181,8 +184,8 @@ for (const engine of ['transcript', 'sherpa']) {
 const replyDone = r => { r.g.wake(); r.g.setSpeaking(true); r.g.setSpeaking(false); };
 const heard = g => { if (g.heard) g.heard(); };      // absent before fix round 3: the check still runs and fails
 {
-  const r = rig({engine: 'sherpa'});
-  eq('8 default window_s is 10', r.g.opts().window_s, 10);
+  const r = rig({engine: 'sherpa', window_s: 10});   // R9: default window is 15 s; this checks the timing mechanism at 10
+  eq('8 default window_s is 15 (R9: was 10)', RideGate({}, () => {}).opts().window_s, 15);
   replyDone(r);
   r.run(499, () => silence());                 // 9.98 s
   eq('8 open at 9.98 s', r.g.isOpen(), true);
@@ -190,7 +193,7 @@ const heard = g => { if (g.heard) g.heard(); };      // absent before fix round 
   eq('8 closed at 10 s', [r.g.isOpen(), r.g.state()], [false, 'sleep']);
 }
 {   // speech that starts at 9 s and goes on for 15 s with partials: not cut; closes 10 s after it ends
-  const r = rig({engine: 'sherpa'});
+  const r = rig({engine: 'sherpa', window_s: 10});   // R9: default window is 15 s; this checks the timing mechanism at 10
   replyDone(r);
   r.run(450, () => silence());                 // 9 s
   for (let s = 0; s < 15; s++) { r.run(50, () => tone(-20)); heard(r.g); }
@@ -237,7 +240,7 @@ const heard = g => { if (g.heard) g.heard(); };      // absent before fix round 
 // speechy(i): 4 Hz syllable envelope, -24 dB +/- 9 dB, with a 200 ms pause every 2 s (inside the 600 ms hangover)
 const speechy = i => (i % 100 >= 90 ? silence() : tone(-24 + 9 * Math.sin(2 * Math.PI * 4 * i * 0.02) + ((i * 7919) % 5 - 2)));
 {
-  const r = rig({engine: 'sherpa'});
+  const r = rig({engine: 'sherpa', window_s: 10});   // R9: default window is 15 s; this checks the timing mechanism at 10
   replyDone(r);
   r.run(100, () => silence());                 // 2 s
   r.run(1990, speechy);                        // 39.8 s of continuous speech (ends on a syllable), no partial
@@ -294,7 +297,7 @@ const PATTERNS = [['single', [-34, -14]], ['typing', [-34, -14]], ['rapid', [-34
 {   // an open window is not held by typing: it closes window_s after the reply, like silence does
   const res = [];
   for (const [pattern, lv] of PATTERNS) for (let seed = 1; seed <= 3; seed++) {
-    const r = rig({engine: 'sherpa'});
+    const r = rig({engine: 'sherpa', window_s: 10});   // R9: default window is 15 s; this checks the timing mechanism at 10
     replyDone(r);
     let slept = null, i = 0;
     for (const f of TAPS.frames(TAPS.tapAudio({seconds: 60, seed, pattern, level_db: lv}))) { r.g.feed(f); i++; if (slept === null && r.g.state() === 'sleep') slept = i * 0.02; }
@@ -374,12 +377,32 @@ const PATTERNS = [['single', [-34, -14]], ['typing', [-34, -14]], ['rapid', [-34
   r.ev.length = 0;
   r.run(3, () => tone(-20, 77));
   eq('A after the tail: real audio again', r.audio().map(e => e.pcm[0]), [77, 77, 77]);
-  // the hold never counted as talking: 2 s after wake (1 s held + tail + 60 ms) the window ran out on schedule
+  // R7-B: our own cue's time does not count against the window either (the wake cue took about 3 s of the 10 s on
+  // the rider's ride). The window_s of quiet starts when the hold and its tail end; a held cue is still not talking.
   const w = rig({engine: 'sherpa', window_s: 2});
   w.g.wake(); w.g.setSpeaking(true); w.g.setSpeaking(false);   // a window
   w.g.hold(true); w.run(80, () => tone(-20)); w.g.hold(false);  // 1.6 s held: loud but not talking
-  w.run(30, () => silence());
-  eq('A window not extended by a held cue', w.g.state(), 'sleep');
+  w.run(15, () => silence());                                   // the 300 ms tail
+  w.run(90, () => silence());                                   // 1.8 s of quiet after the tail
+  eq('R7-B window counts from the end of the cue: 1.8 s quiet after it, still open', w.g.state(), 'window');
+  eq('R7-B a held cue is not talking (no vad edge)', w.kinds().filter(k => k === 'vad').length, 0);
+  w.run(11, () => silence());                                   // 2.02 s after the tail
+  eq('R7-B window_s of quiet after the cue: asleep', w.g.state(), 'sleep');
+  // the wake cue: 3 s held right after the wake word, then 9 s of quiet: still awake (old code: asleep at 10 s)
+  const k = rig({engine: 'sherpa', window_s: 10});   // R9: default window is 15 s; this checks the timing mechanism at 10
+  k.g.wake(); k.g.hold(true); k.run(150, () => tone(-20)); k.g.hold(false);
+  k.run(15 + 450, () => silence());
+  eq('R7-B wake cue 3 s + 9 s quiet: still awake', k.g.state(), 'awake');
+  k.run(60, () => silence());
+  eq('R7-B wake cue 3 s + 10.2 s quiet: asleep', k.g.state(), 'sleep');
+  // a cue that never ends (stalled on the phone) pauses the clock only for hold_max_ms (6 s), then the window runs
+  const st = rig({engine: 'sherpa', window_s: 2});
+  st.g.wake(); st.g.hold(true);
+  st.run(390, () => tone(-20));                                 // 7.8 s held: 6 s paused + 1.8 s counted
+  eq('R7-B stalled cue: still awake at 7.8 s', st.g.state(), 'awake');
+  st.run(15, () => tone(-20));                                  // 8.1 s: past hold_max_ms + window_s
+  eq('R7-B stalled cue: asleep after hold_max_ms + window_s', st.g.state(), 'sleep');
+  eq('R7-B hold_max_ms default', st.g.opts().hold_max_ms, 6000);
   // sleep: a held cue fills no pre-roll and opens no probe (transcript engine)
   const s = rig({engine: 'transcript'});
   s.g.hold(true); s.run(60, () => tone(-20, 5)); s.g.hold(false);

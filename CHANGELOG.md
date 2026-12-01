@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.4.0 (2026-12-01)
+
+### Voice at speed and the helmet (after the 0.3.0 rides)
+- **Adaptive mic gate** `vad_floor_db` (3 to 20 dB, off by default): the loud threshold follows the noise floor (a low
+  percentile of the last 3 s) plus this margin, never below `mic_base_db` and never above the speed ceiling, instead
+  of rising with speed. Each 1 Hz ride-log record carries the second's mic levels (`mic`: p20/p50/p90, threshold,
+  floor), so a setting can be judged from the ride afterwards.
+- **Gate timeline** (`gate_log` in `turns.jsonl`): every gate change and VAD edge with its time, the state names and
+  the last mic level, no words. A sleep with the VAD still on is a cut mid sentence.
+- **Speech under a strict VAD bar keeps the window open** (R9): a run over a relaxed bar (8 dB under the VAD bar) with a
+  strict burst of 80 ms or more and a second burst or 800 ms of body counts as talking for the conversation window,
+  so the window no longer closes mid sentence when the VAD is tuned strict. Bounded: 20 s from the last utterance
+  start or cue end, 90 s from the wake or reply end. Taps, tap tails and flat noise do not hold it.
+- **Follow-up window 15 s** (was 10): `window_s` default, counted from the end of the reply and its end tone.
+- **Hermes engine dictation cap** `hermes_phrase_cap_s` (default 60, 10 to 300): the 28 s cut was the Whistle helper's
+  limit and no longer applies to `stt_engine: hermes`.
+- **Speech under the VAD bar is no longer thrown away** (`sleep_keep_s`, default 2.5 s, `stt_engine: hermes`): when
+  the window closes on its timer right after a wake word, the buffered audio goes to speech-to-text instead of being
+  dropped as `stale_gate` (logged `sleep_kept`). MUTE and Stop never send it. The follow-up window after a reply is
+  not covered yet.
+- **The window starts after the cue**: time while Ride's own wake or done cue plays no longer counts against
+  `window_s`; a cue held past 6 s (`hold_max_ms`) stops pausing the clock.
+- **Clip levels**: every phrase logs `db_p50`, `db_p90` and `peak_db` (dB of its 20 ms frames), so a VAD step can be
+  chosen from the rider's own voice. The optional local `KEEP_AUDIO` capture now covers the Hermes engine, capped by
+  `keep_audio_mb` (200 MB).
+- **Cron deliveries stay out of the helmet**: a scheduled job fanned out to every platform (`deliver: all`) is not
+  spoken, and neither is its audio attachment; the other platforms still get it. A job aimed at Ride, or set up from
+  a Ride turn (`deliver: origin`), is spoken as before.
+- **Session titles**: after a phone reset the new session is titled `Ride-YYYY-MM-DD-HHMM` (local time) through an
+  ordinary `/title`, in the background; a title already taken gets `-2`.
+- **Docs**: the live-voice section now says that the live provider's model also writes the requests your agent
+  receives as your turns (disclosure added by the catalog maintainer when listing 0.3.0).
+
 ## 0.3.0
 
 ### Speech-to-text through Hermes (local Whisper)

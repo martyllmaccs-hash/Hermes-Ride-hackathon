@@ -146,8 +146,18 @@ wake spotter's threshold (`wake_threshold`). Both are settings, and both can be 
 ```
 python3 tools/ride_tune.py vad up|down|set <dB>     # up = stricter (+3 dB): ignores more wind, needs a louder voice; -70 to -5
 python3 tools/ride_tune.py wake up|down|set <0..1>  # up = wakes more easily (-0.05); 0.05 to 0.9
+python3 tools/ride_tune.py floor up|down|set <dB>|off  # adaptive gate margin; first up = on at 6 dB; 3 to 20, under 3 = off
 python3 tools/ride_tune.py show | reset
 ```
+
+- **Adaptive gate (`vad_floor_db`, off by default).** The speed rule raises the loud threshold with speed, but a phone's
+  own processing tends to hold the voice near one level at every speed while the wind lifts the floor under it, so at
+  40-70 km/h the threshold can meet the voice and the window closes mid-sentence. With `vad_floor_db` set, the loud
+  threshold is the noise floor (a low percentile of the last 3 s, which may rise at most 1.5 dB per second) plus that
+  margin, never below `mic_base_db` and never above the speed ceiling. Known limit: gusty wind whose level jumps past
+  the margin can still hold the gate open, as with the speed rule. Each 1 Hz ride-log record carries `mic` (level
+  percentiles, threshold, floor, the longest loud run under the rule in use and under the other one, ms of silent
+  audio), levels only and no audio, so a ride shows how either rule would have behaved.
 
 - The rider just says "VAD up" or "wake up" to the agent; the agent runs the tool. It writes `tune.json` in the
   plugin's data folder (`$HERMES_HOME/plugin-data/hermes-ride/`, `~/.hermes` when `HERMES_HOME` is unset). The server

@@ -5,7 +5,9 @@
 //   probe     transcript wake engine only: VAD speech in sleep opens STT so the phone can look for the wake word
 //             in the committed text; probeResult(false) sends it back to sleep.
 //   awake     opened by the wake word: STT open, every frame streams (Scribe needs the silence to commit)
-//   window    after the reply's done cue: stays open window_s (10 s) with no speech, so follow-ups need no wake word.
+//   window    after the reply's done cue: stays open window_s (15 s) with no speech, so follow-ups need no wake word.
+//             R7-B: time while one of our own cues is held (the wake cue, the done cue) does not count: the window_s of
+//             quiet starts when the hold and its tail end.
 //             Speech in progress keeps it open: VAD speech, or a Scribe partial (heard()) in the last 1.5 s (R3-5).
 //             A VAD run whose level stays flat (steady noise) stops counting after vad_alone_ms (R3-9); a run whose
 //             level varies like speech always counts, partials or not (AUD-R3-03)
@@ -23,10 +25,24 @@
 // preroll_ms: before a VAD start (transcript probe). wake_preroll_ms: before a sherpa hit, which fires ~0.1 s after
 // the phrase ends, so the whole "Hey Lana" reaches STT and can be stripped (live run 1: 800 ms gave "Anna, ...").
 const RIDE_GATE_DEFAULTS = {base_db: -38, k: 0.15, cap_db: -25, hangover_ms: 2000, preroll_ms: 800, wake_preroll_ms: 1500,
-                            window_s: 10,
+                            window_s: 15,
                             start_frames: 2, probe_tail_ms: 1500, engine: 'sherpa',
                             vad_alone_ms: 8000, heard_ms: 1500, vary_ms: 1000, vary_db: 3,
-                            voiced_ms: 300, voiced_hold_ms: 1500, cue_tail_ms: 300};
+                            voiced_ms: 300, voiced_relax_db: 8, relax_max_ms: 20000, relax_hard_ms: 90000, relax_body_ms: 800, relax_gap_ms: 300, voiced_hold_ms: 1500, cue_tail_ms: 300, hold_max_ms: 6000,
+                            floor_db: 0, floor_ms: 3000, floor_pct: 20, floor_min_frames: 25, floor_rise_dbs: 1.5};
+// R8 (A1): floor_db > 0 replaces the speed formula with max(base_db, noise floor + floor_db). The noise floor is the
+// floor_pct percentile of the last floor_ms of live frames (speech has gaps between syllables, so a low percentile is
+// the wind). Exact digital zeros (iOS processing while a reply plays) and held cue frames are not evidence and never
+// enter it; it is tracked in every state, sleep too, so it is warm at a wake. Until floor_min_frames are seen the speed
+// formula applies. Measured basis (ride 30 Nov): the phone pins the rider's voice near -8 dB at every speed while the
+// wind lifts the floor, so the speed formula's threshold met the voice at 40-70 km/h (0.4 voiced runs per 10 s; floor +
+// 6 dB: 6.4, offline replay of 46 clips). 0 = the speed formula (the default).
+// Review fixes: the threshold keeps cap_db as its ceiling (a wind floor near the voice must not lift the bar over it);
+// the floor may rise at most floor_rise_dbs dB per second (it falls at once), so a long gapless sentence does not
+// become 'wind' within 3 s; before the floor is known, floor mode is strict (cap_db) so a page start in wind opens no
+// probe. Known open risk (measured in review, not fixed): gusty wind whose frames jitter over floor + margin keeps the
+// VAD's speech flag on, as the speed formula does; the A0 levels (alt, run) are there to measure it on the road.
+const RIDE_FLOOR_ALT_DB = 6;             // A0: levels().alt replays the floor rule at this margin while it is off
 
 function rideFrameDb(pcm) {
   let s = 0;
@@ -40,8 +56,9 @@ function RideGate(opts, emit) {
   let ringMax = Math.max(1, Math.round(Math.max(o.preroll_ms, o.wake_preroll_ms) / FRAME));
   let state = 'sleep', t = 0, speed = 0, speech = false, loud = 0, quietMs = 0;
   let lastActivity = 0, busy = false, probeTailLeft = 0, sentMs = 0, open = false;
-  let held = false, tailLeft = 0;            // Fix A: hold() and the cue_tail_ms after it
+  let held = false, tailLeft = 0, heldSince = 0;   // Fix A: hold() and the cue_tail_ms after it; R7-B: hold start
   let lastDb = -Infinity;                      // WP5: the level of the last frame, read by the orb (no second analysis)
+  let relaxRun = 0, relaxBursts = 0, relaxFrom = 0, relaxTurn = 0, relaxGap = 0;                            // R9: consecutive frames over the relaxed bar (threshold - voiced_relax_db)
   let runStart = 0, lastHeard = -Infinity, lastVoiced = -Infinity;   // WP3: lastVoiced = last frame of a run >= voiced_ms    // R3-9: start of the current VAD run; last Scribe partial (heard())
   const lv = []; let lvSum = 0, lvSq = 0;      // AUD-R3-03: frame levels of the last vary_ms (clamped), running sums
   function level(db) {                         // -> the spread (standard deviation, dB) of the last vary_ms of levels
@@ -52,10 +69,50 @@ function RideGate(opts, emit) {
     return Math.sqrt(Math.max(0, lvSq / lv.length - m * m));
   }
 
-  function threshold() { return Math.min(o.base_db + o.k * Math.max(0, speed), o.cap_db); }
-  function setState(s) {
+  const floorBuf = []; let floorDb = null, floorTick = 0;
+  function speedThreshold() { return Math.min(o.base_db + o.k * Math.max(0, speed), o.cap_db); }
+  function floorThreshold(margin) {
+    return floorDb === null ? o.cap_db : Math.min(Math.max(o.base_db, floorDb + margin), o.cap_db);
+  }
+  function floorOn() { return o.floor_db >= 3; }        // under 3 dB is off everywhere (adapter, core, tool)
+  function threshold() { return floorOn() ? floorThreshold(o.floor_db) : speedThreshold(); }
+  function altThreshold() { return floorOn() ? speedThreshold() : floorThreshold(RIDE_FLOOR_ALT_DB); }
+  function noteFloor(db) {
+    if (!(db > -100)) return;              // a digital zero is not wind
+    floorBuf.push(db);
+    while (floorBuf.length > Math.max(1, Math.round(o.floor_ms / FRAME))) floorBuf.shift();
+    if (++floorTick % 5 && floorDb !== null) return;   // recomputed every 100 ms
+    if (floorBuf.length < o.floor_min_frames) { floorDb = null; return; }
+    const s = floorBuf.slice().sort((a, b) => a - b);
+    const p = s[Math.min(s.length - 1, Math.floor(s.length * o.floor_pct / 100))];
+    floorDb = floorDb === null || p <= floorDb ? p : Math.min(p, floorDb + o.floor_rise_dbs * 5 * FRAME / 1000);
+  }
+  // R8 (A0): per-second mic summary for the 1 Hz ride log: dB percentiles of live frames, mean threshold in use, floor,
+  // longest loud run (ms) under the rule in use and under the other one, ms of zero or held audio. Levels only, no audio.
+  // run/alt are the longest run that touched this second, counted from where it began (runs carry across seconds,
+  // so a long wind run shows its full length); dbs is capped, so a stalled telemetry timer cannot grow it
+  let st = null, cr = 0, ca = 0;
+  function stNew() { return {dbs: [], thr: 0, zero: 0, run: 0, alt: 0}; }
+  function stFrame(db) {
+    if (!st) st = stNew();
+    if (!(db > -100)) { st.zero += FRAME; cr = ca = 0; return; }
+    const th = threshold();
+    if (st.dbs.length < 250) { st.dbs.push(db); st.thr += th; }
+    cr = db > th ? cr + 1 : 0; ca = db > altThreshold() ? ca + 1 : 0;
+    st.run = Math.max(st.run, cr); st.alt = Math.max(st.alt, ca);
+  }
+  function levels() {
+    const s = st; st = null;
+    if (!s || (!s.dbs.length && !s.zero)) return null;
+    const r1 = v => v === null ? null : Math.round(v * 10) / 10;
+    const d = s.dbs.slice().sort((a, b) => a - b), n = d.length;
+    const p = q => n ? r1(d[Math.min(n - 1, Math.floor(n * q / 100))]) : null;
+    return {p20: p(20), p50: p(50), p90: p(90), thr: n ? r1(s.thr / n) : null, floor: r1(floorDb),
+            run: s.run * FRAME, alt: s.alt * FRAME, zero: s.zero};
+  }
+  function setState(s, why) {
     if (s === state) return;
-    state = s; emit({e: 'state', s});
+    state = s; emit(why ? {e: 'state', s, why} : {e: 'state', s});
   }
   function openStt(prerollMs) {
     if (!open) { open = true; emit({e: 'open'}); }
@@ -70,17 +127,22 @@ function RideGate(opts, emit) {
   function feedHeld(pcm) {                   // Fix A: our own cue is playing: silence out, VAD untouched
     if (!held) tailLeft -= FRAME;
     lastDb = -120;
+    stFrame(-120);                          // R8: held audio counts as zero in levels(), and never feeds the floor
     if (state === 'sleep') return;
     const zero = new Int16Array(pcm.length);
     if (state === 'probe') { if (speech || probeTailLeft > 0) send(zero); return; }
     send(zero);
-    if (state !== 'speaking' && !busy && t - lastActivity >= o.window_s * 1000) sleep();
+    // R7-B: the cue's own time does not count against the window: window_s of quiet starts when the hold ends. A hold
+    // that runs past hold_max_ms (a stalled cue: the media watchdog can take up to a minute) stops pausing the clock.
+    if ((state === 'awake' || state === 'window') && (!held || t - heldSince < o.hold_max_ms)) lastActivity = t;
+    if (state !== 'speaking' && !busy && t - lastActivity >= o.window_s * 1000) sleep('window');
   }
   function feed(pcm, db) {
     t += FRAME;
     if (held || tailLeft > 0) { feedHeld(pcm); return; }
     if (db === undefined || db === null) db = rideFrameDb(pcm);
     lastDb = db;
+    noteFloor(db); stFrame(db);
     // ---- VAD with a start run and a hangover
     const isLoud = db > threshold();
     let edge = 0;
@@ -96,7 +158,24 @@ function RideGate(opts, emit) {
     // frames that make a run of voiced_ms. Only voiced audio opens a probe in sleep or counts as talking in a window.
     const voicedRun = Math.max(2, Math.round(o.voiced_ms / FRAME));
     const voiced = speech && loud >= voicedRun;
+    // R9: under a strict bar (rider tuned to -18 dB) syllables clear it in bursts of 80 to 280 ms, so no run was voiced_ms
+    // long and `talking` stayed false while he spoke: the window timer ran out mid sentence (13 sleeps, ride of 1 Dec).
+    // For the window timer only, a run over the RELAXED bar (threshold - voiced_relax_db) also counts as voiced: speech
+    // holds the relaxed bar through a whole word, while a tap or thunk does not stay over it for voiced_ms. The probe
+    // from sleep still needs the strict run.
+    // in floor mode the relaxed bar stays at least 3 dB over the noise floor (floor_db - 3 below the strict bar at most)
+    const relax = floorOn() ? Math.max(0, Math.min(o.voiced_relax_db, o.floor_db - 3)) : o.voiced_relax_db;
+    if (speech && db > threshold() - relax) { relaxRun++; relaxGap = 0; if (loud === 4) relaxBursts++; }
+    else { relaxGap += FRAME; if (relaxGap > o.relax_gap_ms || !speech) { relaxRun = 0; relaxBursts = 0; } }   // dips between words are tolerated
+    // Review (wind, tap tails, engine ripple, 2nd audit): a relaxed run counts as speech when it holds a strict burst of
+    // 80 ms or more (a tap is shorter) and either a second burst (syllables) or 600 ms of body. Relaxed-only refreshes last at
+    // most relax_max_ms from the last utterance start / cue end (relaxFrom) and relax_hard_ms from the wake, the end of the
+    // reply or the end of thinking (relaxTurn), so wind that clears the relaxed bar cannot hold the window open for ever,
+    // while a long dictation (each new VAD start re-arms relaxFrom) is not cut at 20 s.
+    if (edge === 1) relaxFrom = t;
     if (voiced) lastVoiced = t;
+    else if (relaxRun >= voicedRun && (relaxBursts >= 2 || (relaxBursts >= 1 && relaxRun * FRAME >= o.relax_body_ms))
+             && t - relaxFrom < o.relax_max_ms && t - relaxTurn < o.relax_hard_ms) lastVoiced = t;
     const varying = level(db) >= o.vary_db && lv.length * FRAME >= o.vary_ms / 2;
     const talking = speech && t - lastVoiced < o.voiced_hold_ms && (varying || t - runStart < o.vad_alone_ms || t - lastHeard < o.heard_ms);
     if (talking) lastActivity = t;
@@ -119,9 +198,10 @@ function RideGate(opts, emit) {
     send(pcm);
     if (edge) emit({e: 'vad', s: edge > 0 ? 1 : 0, at: t});
     if (edge === 1 && state === 'window') setState('awake');
-    if (state !== 'speaking' && !busy && !talking && t - lastActivity >= o.window_s * 1000) sleep();
+    if (state !== 'speaking' && !busy && !talking && t - lastActivity >= o.window_s * 1000) sleep('window');
   }
-  function wake() {                        // the wake word fired (sherpa) or matched (transcript probe)
+  function wake() {
+    relaxFrom = relaxTurn = t;            // the wake word fired (sherpa) or matched (transcript probe)
     lastActivity = t;
     if (state === 'probe') { setState('awake'); return; }
     if (state !== 'sleep') { setState('awake'); return; }
@@ -131,18 +211,20 @@ function RideGate(opts, emit) {
     if (state !== 'probe') return;
     if (hit) wake(); else { closeStt(); ring.length = 0; setState('sleep'); }
   }
-  function sleep() { closeStt(); setState('sleep'); }
+  // R7-A: only the window timer passes why 'window' (the server may then transcribe the buffer); a sleep() called from
+  // outside (MUTE, Stop) has no why, and its audio is always dropped
+  function sleep(why) { relaxRun = relaxBursts = 0; closeStt(); setState('sleep', why === 'window' ? 'window' : undefined); }
   function hold(on) {
-    if (on) { held = true; tailLeft = 0; }
-    else if (held) { held = false; tailLeft = o.cue_tail_ms; }
+    if (on) { if (!held) heldSince = t; held = true; tailLeft = 0; relaxRun = relaxBursts = 0; }
+    else if (held) { held = false; tailLeft = o.cue_tail_ms; relaxFrom = t; }
   }
   function dropPreroll() { ring.length = 0; }   // AUD-R3-02: Stop leaves no retained audio a late wake could forward
   function setSpeaking(on) {
     if (on) { if (state === 'awake' || state === 'window') setState('speaking'); }   // D1: a probe stays a probe (wake word first)
-    else if (state === 'speaking') { lastActivity = t; setState('window'); }
+    else if (state === 'speaking') { lastActivity = t; relaxFrom = relaxTurn = t; setState('window'); }
   }
   function heard() { lastActivity = lastHeard = t; }   // R3-5: Scribe recognised speech now (it may be under the VAD threshold)
-  function setBusy(on) { busy = !!on; if (!busy) lastActivity = t; }
+  function setBusy(on) { busy = !!on; if (!busy) { lastActivity = t; relaxFrom = relaxTurn = t; } }
   function setSpeed(kmh) { speed = Number.isFinite(kmh) ? kmh : 0; }
   function configure(opts2) {            // hello.cfg from the server (undefined values keep the defaults)
     for (const [k, v] of Object.entries(opts2 || {})) if (v !== undefined && v !== null) o[k] = v;
@@ -150,7 +232,7 @@ function RideGate(opts, emit) {
   }
   function setEngine(name) { o.engine = name === 'transcript' ? 'transcript' : 'sherpa'; }
   function takeSentMs() { const s = sentMs; sentMs = 0; return s; }
-  return {feed, hold, held: () => held || tailLeft > 0, wake, probeResult, sleep, dropPreroll, setSpeaking, setBusy, heard, setSpeed, threshold, takeSentMs, configure, setEngine,
+  return {feed, hold, held: () => held || tailLeft > 0, wake, probeResult, sleep, dropPreroll, setSpeaking, setBusy, heard, setSpeed, threshold, takeSentMs, configure, setEngine, levels,
           opts: () => Object.assign({}, o),
           state: () => state, speech: () => speech, isOpen: () => open, now: () => t, prerollFrames: () => ring.length,
           level: () => lastDb};

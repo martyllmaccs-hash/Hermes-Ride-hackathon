@@ -120,7 +120,7 @@ class Live(LiveBase):
         self.assertEqual(h['v'], 2)
         cfg = h['cfg']
         self.assertEqual(cfg['stt_route'], 'phone')
-        self.assertEqual(cfg['window_s'], 10)                 # fix round 3, R3-5 (was 30)
+        self.assertEqual(cfg['window_s'], 15)                 # R9 (was 10 from fix round 3, R3-5; was 30)
         self.assertEqual(cfg.get('cue_gain'), 0.5)           # R3-2: cue/clip loudness, separate from the voice
         self.assertEqual(cfg.get('tone_first_s'), 1.2)       # WP2: doo-doo lead-in after 'thinking'
         self.assertEqual(cfg.get('double_tap_ms'), 350)      # WP4: the mute double tap
@@ -128,8 +128,9 @@ class Live(LiveBase):
         self.assertEqual((cfg.get('orb_design'), cfg.get('word')), ('simple', False))   # WP5: the orb; word = debug
         self.assertEqual(cfg.get('orb_motion'), 1.0)         # P4: the orb moves with the bike (gain, 0 = off)
         self.assertEqual((cfg['cues'].get('mute'), cfg['cues'].get('unmute')), ('cues/mute.m4a', 'cues/unmute.m4a'))
+        # R8: floor_db (the adaptive VAD margin) rides in hello too; 0 = off, the speed rule
         self.assertEqual(cfg['vad'], {'base_db': -38.0, 'k': 0.15, 'cap_db': -25.0, 'hangover_ms': 2000,
-                                      'preroll_ms': 800, 'wake_preroll_ms': 1500})
+                                      'preroll_ms': 800, 'wake_preroll_ms': 1500, 'floor_db': 0.0})
         self.assertEqual(cfg['wake']['engine'], 'sherpa')
         self.assertEqual(cfg['cues']['wake'], ['cues/wake_a.m4a', 'cues/wake_b.m4a'])
         self.assertNotIn('key', str(cfg).lower().replace('keyterms', ''))

@@ -96,7 +96,7 @@ class Registration(unittest.TestCase):
         cfg = adapter.core_config({}, {})
         self.assertEqual((cfg['stt_route'], cfg['stt_language'], cfg['languages'], cfg['keyterms'],
                           cfg['end_of_turn_silence_s'], cfg['window_s'], cfg['wake_engine'], cfg['cue_dir']),
-                         ('phone', 'en', 'en', '', 1.2, 10.0, 'sherpa', None))   # English locked
+                         ('phone', 'en', 'en', '', 1.2, 15.0, 'sherpa', None))   # English locked; R9: window 15 s
         cfg = adapter.core_config({'stt_route': 'SERVER', 'keyterms': 'Lana', 'wake_engine': 'transcript',
                                    'window_s': 999, 'language': 'fr'}, {})
         self.assertEqual((cfg['stt_route'], cfg['keyterms'], cfg['wake_engine'], cfg['window_s'], cfg['stt_language']),
@@ -121,6 +121,11 @@ class Registration(unittest.TestCase):
         self.assertEqual(adapter.core_config({}, {})['wake_word'], 'hey hermes')
         self.assertEqual(adapter.core_config({'wake_word': 'Hey Lana'}, {})['wake_word'], 'hey lana')
         self.assertEqual(adapter.core_config({'wake_word': 'hey bogus'}, {})['wake_word'], 'hey hermes')
+
+    def test_hermes_phrase_cap_setting(self):         # R9: the Hermes engine's own cap, longer than the Whistle 28 s
+        self.assertEqual(adapter.core_config({}, {})['hermes_phrase_cap_s'], 60.0)
+        self.assertEqual(adapter.core_config({'hermes_phrase_cap_s': '999'}, {})['hermes_phrase_cap_s'], 300.0)   # clamped
+        self.assertEqual(adapter.core_config({'hermes_phrase_cap_s': '1'}, {})['hermes_phrase_cap_s'], 10.0)
 
     def test_stt_engine_settings(self):               # round 3, B2: Whistle on the host, Scribe stays the default
         cfg = adapter.core_config({}, {})
@@ -191,6 +196,18 @@ class Registration(unittest.TestCase):
         self.assertEqual(cc({'wake_threshold': 'nan'}), 0.25)
         with mock.patch.dict(os.environ, {'RIDE_WAKE_THRESHOLD': '0.3'}):
             self.assertEqual(cc({}), 0.3)
+
+    def test_vad_floor_setting(self):                # R8: adaptive VAD margin over the noise floor (0 = off)
+        cc = lambda e: adapter.core_config(e, {}).get('vad_floor_db')
+        self.assertEqual(cc({}), 0.0)
+        self.assertEqual(cc({'vad_floor_db': '6'}), 6.0)
+        self.assertEqual(cc({'vad_floor_db': 50}), 20.0)
+        self.assertEqual(cc({'vad_floor_db': -3}), 0.0)
+        self.assertEqual(cc({'vad_floor_db': 2}), 0.0)               # under 3 dB is off, as in the tool and the page
+        self.assertEqual(cc({'vad_floor_db': 'junk'}), 0.0)
+        self.assertEqual(cc({'vad_floor_db': 'nan'}), 0.0)
+        with mock.patch.dict(os.environ, {'RIDE_VAD_FLOOR_DB': '8'}):
+            self.assertEqual(cc({}), 8.0)
 
     def test_tone_first_setting(self):                # WP2, P3: the doo-doo lead-in after 'thinking'
         self.assertEqual(adapter.core_config({}, {}).get('tone_first_s'), 1.2)
@@ -856,6 +873,95 @@ class ResetLane(unittest.IsolatedAsyncioTestCase):
         await self.reset()
         await self.a.send('ride', 'Fresh start. Where are we heading?', reply_to='ride-x-t1')
         self.assertEqual(self.said, ['Fresh start. Where are we heading?'])
+
+    # ---- R7: the new session is titled Ride-YYYY-MM-DD-HHMM (local time), through an ordinary /title (public path)
+    async def test_the_new_session_gets_a_ride_date_time_title(self):
+        import re
+        m = await self.reset()
+        self.assertEqual(m['t'], 'reset_done')
+        for _ in range(100):
+            if len(self.gw.events) >= 2:
+                break
+            await asyncio.sleep(0.02)
+        titles = [e for e in self.gw.events if e.text.startswith('/title')]
+        self.assertEqual(len(titles), 1)
+        ev = titles[0]
+        self.assertEqual((ev.get_command(), ev.source.chat_id, ev.source.chat_type), ('title', 'ride', 'dm'))
+        self.assertRegex(ev.get_command_args(), r'^Ride-\d{4}-\d{2}-\d{2}-\d{4}$')
+        self.assertIn(ev.message_id, [r[0] for r in self.a._title_ids])   # its reply ("Title set") is never spoken
+        await self.a.send('ride', 'Session title set: ' + ev.get_command_args(), reply_to=ev.message_id)
+        self.assertEqual(self.said, [])
+        self.assertEqual(self.order, ['interrupt', 'new', 'state', 'reset_done'])
+
+    async def test_a_failed_reset_titles_nothing(self):
+        self.gw.fail = True
+        await self.reset()
+        await asyncio.sleep(0.2)
+        self.assertEqual([e for e in self.gw.events if e.text.startswith('/title')], [])
+
+    async def test_a_title_already_taken_is_retried_with_a_suffix(self):   # two resets in one minute
+        await self.reset()
+        for _ in range(100):
+            if any(e.text.startswith('/title') for e in self.gw.events):
+                break
+            await asyncio.sleep(0.02)
+        (ev,) = [e for e in self.gw.events if e.text.startswith('/title')]
+        first = ev.get_command_args()
+        await self.a.send('ride', f"Title '{first}' is already in use by session x", reply_to=ev.message_id)
+        for _ in range(100):
+            if len([e for e in self.gw.events if e.text.startswith('/title')]) >= 2:
+                break
+            await asyncio.sleep(0.02)
+        titles = [e.get_command_args() for e in self.gw.events if e.text.startswith('/title')]
+        self.assertEqual(titles, [first, first + '-2'])
+        self.assertEqual(self.said, [])
+
+    def test_the_title_uses_local_time(self):
+        import datetime
+        when = datetime.datetime(2026, 11, 30, 8, 42, tzinfo=datetime.timezone.utc)
+        tz = datetime.timezone(datetime.timedelta(hours=11))
+        self.assertEqual(adapter.ride_session_title(when, tz), 'Ride-2026-11-30-1942')
+
+    # ---- R7: cron deliveries never reach the helmet
+    async def test_a_cron_delivery_is_not_spoken(self):
+        r = await self.a.send('ride', 'UFC odds snapshot: 14 fights, 3 moved', metadata={'job_id': 'j1', 'notify': True})
+        self.assertTrue(r.success)                                # delivered as far as the scheduler knows: no retry
+        self.assertEqual(self.said, [])
+        notes = [x for x in read_jsonl(os.path.join(self._tmp.name, 'plugin-data', 'hermes-ride', 'logs',
+                                                    'turns.jsonl')) if x.get('event') == 'internal_notice']
+        self.assertEqual([n['kind'] for n in notes], ['cron'])
+        await self.a.send('ride', 'An ordinary reply.')
+        self.assertEqual(self.said, ['An ordinary reply.'])
+
+    def fake_jobs(self, jobs):
+        import types
+        from unittest import mock
+        m = types.ModuleType('cron.jobs')
+        m.get_job = lambda jid: jobs.get(jid)
+        return mock.patch.dict(sys.modules, {'cron': types.ModuleType('cron'), 'cron.jobs': m})
+
+    async def test_a_cron_the_rider_set_up_from_ride_is_spoken(self):   # 'remind me in 20 minutes' on the bike
+        with self.fake_jobs({'mine': {'deliver': 'origin', 'origin': {'platform': 'ride', 'chat_id': 'ride'}},
+                             'aimed': {'deliver': 'ride:ride'},
+                             'fan': {'deliver': 'origin,all', 'origin': {'platform': 'telegram'}}}):
+            await self.a.send('ride', 'Reminder: fuel up.', metadata={'job_id': 'mine'})
+            await self.a.send('ride', 'Aimed at Ride.', metadata={'job_id': 'aimed'})
+            await self.a.send('ride', 'Odds table.', metadata={'job_id': 'fan'})
+        self.assertEqual(self.said, ['Reminder: fuel up.', 'Aimed at Ride.'])
+
+    async def test_a_silenced_crons_audio_is_not_played(self):   # MEDIA: attachments carry no job_id
+        path = os.path.join(self._tmp.name, 'odds.mp3')
+        with open(path, 'wb') as f:
+            f.write(b'ID3' + b'\0' * 64)
+        sent = []
+        orig = self.a.core.audio_segment
+        async def seg(data, mime):
+            sent.append(mime); return await orig(data, mime)
+        self.a.core.audio_segment = seg
+        await self.a.send('ride', 'Odds table.', metadata={'job_id': 'gone'})
+        r = await self.a.send_voice('ride', path, metadata={'notify': True})
+        self.assertTrue(r.success)
+        self.assertEqual(sent, [])
 
     # ---- the Ride Summary card: the agent's own reply in the old session, just before the /new (public path)
     def prompt_logs(self):

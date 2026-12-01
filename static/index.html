@@ -416,7 +416,7 @@ const gate = RideGate({engine: 'sherpa'}, ev => {
   } else if (ev.e === 'vad') send({t: 'vad', s: ev.s, at: ev.at});
   else if (ev.e === 'state') {
     C.setGate(ev.s);
-    send({t: 'gate', s: ev.s});          // AUD-V2-06: the server route checks the wake word itself while probing
+    send({t: 'gate', s: ev.s, db: isFinite(gate.level()) ? Math.round(gate.level() * 10) / 10 : null, ...(ev.why ? {why: ev.why} : {})});   // AUD-V2-06: the server route checks the wake word itself while probing; R6c: db = the last frame's level, for the gate_log
     if (ev.s !== 'sleep') sendSensors();
     if (ev.s === 'awake') flushTelemetry(true);
   }
@@ -467,9 +467,14 @@ function flushUsage() {
   const s = stt.takeUsageS();
   if (s > 0) send({t: 'stt_usage', s});
 }
+// R8: the adaptive VAD margin (dB over the noise floor), 0 = the speed formula; anything else keeps the gate's value
+function rideFloorDb(x) {
+  const n = typeof x === 'number' ? x : typeof x === 'string' && x.trim() !== '' ? Number(x) : NaN;
+  return isFinite(n) && n >= 0 && n <= 20 ? (n < 3 ? 0 : n) : undefined;   // under 3 dB is off
+}
 function configureGate() {               // cfg from hello: thresholds, pre-roll, window length
   const v = cfg.vad || {};
-  gate.configure({base_db: v.base_db, k: v.k, cap_db: v.cap_db, hangover_ms: v.hangover_ms,
+  gate.configure({base_db: v.base_db, k: v.k, cap_db: v.cap_db, hangover_ms: v.hangover_ms, floor_db: rideFloorDb(v.floor_db),
                   preroll_ms: v.preroll_ms, wake_preroll_ms: v.wake_preroll_ms, window_s: cfg.window_s});
 }
 
@@ -479,7 +484,8 @@ function configureGate() {               // cfg from hello: thresholds, pre-roll
 // the old one. Each change is answered with {t:'tuned'} (the values now in use).
 let tuneGen = 0;
 function tunedAck(ok) {
-  send({t: 'tuned', ok, vad_base_db: gate.opts().base_db, wake_threshold: Number((cfg.wake || {}).threshold) || null});
+  send({t: 'tuned', ok, vad_base_db: gate.opts().base_db, vad_floor_db: gate.opts().floor_db,
+        wake_threshold: Number((cfg.wake || {}).threshold) || null});
 }
 function onTune(m) {
   const db = Number(m.vad && m.vad.base_db), th = Number(m.wake && m.wake.threshold);
@@ -489,6 +495,8 @@ function onTune(m) {
     if (isFinite(cap) && cap >= -60 && cap <= 0) v.cap_db = cap;    // the speed ceiling moves with the base
     cfg.vad = Object.assign({}, cfg.vad || {}, v); configureGate();
   }
+  const fl = rideFloorDb(m.vad && m.vad.floor_db);          // R8: the adaptive VAD switches alone or with a new base
+  if (fl !== undefined) { cfg.vad = Object.assign({}, cfg.vad || {}, {floor_db: fl}); configureGate(); }
   if (!(m.wake && isFinite(th) && th > 0 && th < 1 && th !== Number(w.threshold))) { tunedAck(true); return; }
   if (capStopped || engineName !== 'sherpa' || !wakeEngine) {   // no spotter to rebuild: used at the next load
     cfg.wake = Object.assign({}, w, {threshold: th}); tunedAck(true); return;
@@ -993,7 +1001,8 @@ function onAck(m) {
   if (lastBatchFull && outbox.size() && outbox.size() < before) { lastBatchFull = false; flushTelemetry(true); }
 }
 function telemetryTick() {
-  const rec = tel.tick(Date.now());
+  const rec = tel.tick(Date.now()), mic = gate.levels();   // R8 (A0): this second's mic levels ride along
+  if (rec && mic) rec.mic = mic;
   if (rec) { lastRec = rec; outbox.add(rec); store(rec); gate.setSpeed(rec.spd || 0); }
   hz30.tick(Date.now());
   // R4-2b: a finished 30 Hz chunk joins the outbox behind this second's record (t = now + 0.5 ms, never a record's t),

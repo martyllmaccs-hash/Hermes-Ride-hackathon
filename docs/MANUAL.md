@@ -38,7 +38,7 @@ The short version for the person on the bike. Install and settings: `README.md`.
   app.
 
 ## Tuning it on the road
-Two things can be adjusted while you ride, by asking, with no restart:
+Three things can be adjusted while you ride, by asking, with no restart:
 
 | Say | When | What changes |
 |---|---|---|
@@ -46,6 +46,7 @@ Two things can be adjusted while you ride, by asking, with no restart:
 | "VAD down" | it misses quiet words | the mic hears quieter sound |
 | "wake up" | it misses the wake word | the wake word triggers more easily |
 | "wake down" | it wakes when nobody said the wake word | the wake word needs a clearer match |
+| "floor up" (first time) | it stops hearing you at speed | the mic follows the wind instead of the speed ("floor off" goes back) |
 
 Go one step at a time until it starts failing, then one step back. Each step is logged with its time, so after the
 ride you and your agent can see where the edge was. Ask "show the tuning" for the values in use and "reset the

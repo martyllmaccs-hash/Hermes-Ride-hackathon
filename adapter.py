@@ -21,6 +21,7 @@ import mimetypes
 import os
 import re
 import threading
+import time
 import uuid
 import weakref
 from typing import Any, Optional
@@ -33,7 +34,7 @@ from gateway.platforms.base import (AudioFormat, BasePlatformAdapter, ExecApprov
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 
 from . import ride_logic as rl
-from .ride_core import RideServer, redact
+from .ride_core import RideServer, floor_margin, redact
 
 log = logging.getLogger('hermes_ride')
 
@@ -52,11 +53,49 @@ _MAX_VOICE_FILE = 8 << 20
 _REVIEW_LINE = re.compile('^\\s*\U0001f4be')
 
 
+def _cron_meant_for_ride(job_id) -> bool:
+    """R7: True when the scheduled job names Ride as its target: deliver lists 'ride' / 'ride:<chat>', or 'origin'
+    with a job created from a Ride turn (a reminder the rider set on the bike). A fan-out ('all') or a job for
+    another platform is not. Unknown (no cron module, job gone, unreadable) counts as not meant for Ride."""
+    try:
+        from cron.jobs import get_job
+        job = get_job(str(job_id)) or {}
+    except Exception:
+        return False
+    targets = [x.strip().lower() for x in str(job.get('deliver') or '').split(',') if x.strip()]
+    if any(x == 'ride' or x.startswith('ride:') for x in targets):
+        return True
+    origin = job.get('origin') if isinstance(job.get('origin'), dict) else {}
+    return 'origin' in targets and str(origin.get('platform') or '').lower() == 'ride'
+
+
 def _notice_kind(metadata: Optional[dict], content: str) -> Optional[str]:
-    """'review' for the background review, else None (spoken)."""
+    """'review' for the background review, 'cron' for a scheduled job's delivery not meant for Ride, else None
+    (spoken)."""
+    job_id = (metadata or {}).get('job_id')
+    if job_id and not _cron_meant_for_ride(job_id):
+        # R7: a cron job fanned out here (deliver 'all' reaches every connected platform, the helmet included; the
+        # rider's 30 Nov ride heard an hourly odds table read out). Never spoken; the other targets still get it.
+        # A job the rider set up from Ride (deliver origin) or one aimed at Ride is spoken as before.
+        return 'cron'
     if (metadata or {}).get('_interim_send') and _REVIEW_LINE.match(content or ''):
         return 'review'
     return None
+
+
+def ride_session_title(when=None, tz=None) -> str:
+    """R7: the uniform title of a new Ride session, Ride-YYYY-MM-DD-HHMM in Hermes's configured local time (the
+    host's clock otherwise). Sorts by date in any session list."""
+    import datetime
+    if tz is None:
+        try:
+            from hermes_time import get_timezone
+            tz = get_timezone()
+        except Exception:
+            tz = None
+    when = when or datetime.datetime.now(datetime.timezone.utc)
+    local = when.astimezone(tz) if tz is not None else when.astimezone()
+    return local.strftime('Ride-%Y-%m-%d-%H%M')
 
 
 def _secret(name: str) -> Optional[str]:
@@ -129,6 +168,7 @@ def core_config(extra: dict, hermes_cfg: dict) -> dict:
     whisper_py, whisper_weights = _whistle_defaults(hermes_cfg)     # round 3 (B2): Whistle on this host
     mic_db = num('mic_base_db', 'RIDE_MIC_BASE_DB', -38.0)   # Fix E: the gate's loud threshold at standstill (dB)
     wake_th = num('wake_threshold', 'RIDE_WAKE_THRESHOLD', 0.25)   # R6: the spotter's threshold (lower = easier)
+    floor_db = num('vad_floor_db', 'RIDE_VAD_FLOOR_DB', 0.0)   # R8: adaptive VAD margin over the noise floor, 0 = off
     play_buf = num('play_buffer_ms', 'RIDE_PLAY_BUFFER_MS', 250)
     play_buf = int(max(0.0, min(1000.0, play_buf))) if play_buf == play_buf else 250   # NaN -> the default
     orb_motion = num('orb_motion', 'RIDE_ORB_MOTION', 1.0)   # P4: how much the orb moves with the bike
@@ -159,11 +199,15 @@ def core_config(extra: dict, hermes_cfg: dict) -> dict:
         'whistle_language': '',          # filled below from stt_language (or the setting when it is not empty)
         'whistle_end_s': max(0.3, min(3.0, num('whistle_end_s', 'RIDE_WHISTLE_END_S', 0.9))),
         'min_phrase_s': max(0.0, min(10.0, num('min_phrase_s', 'RIDE_MIN_PHRASE_S', 0.0))),
+        'sleep_keep_s': max(0.0, min(10.0, num('sleep_keep_s', 'RIDE_SLEEP_KEEP_S', 2.5))),
+        'hermes_phrase_cap_s': max(10.0, min(300.0, num('hermes_phrase_cap_s', 'RIDE_HERMES_PHRASE_CAP_S', 60.0))),
+        'keep_audio_mb': max(0.0, num('keep_audio_mb', 'RIDE_KEEP_AUDIO_MB', 200)),
         'whistle_timeout_s': max(1.0, min(120.0, num('whistle_timeout_s', 'RIDE_WHISTLE_TIMEOUT_S', 20.0))),
-        'window_s': max(0.0, min(300.0, num('window_s', 'RIDE_WINDOW_S', 10))),
+        'window_s': max(0.0, min(300.0, num('window_s', 'RIDE_WINDOW_S', 15))),
         'vad_hangover_ms': max(0, min(5000, int(num('vad_hangover_ms', 'RIDE_VAD_HANGOVER_MS', 2000)))),
         'vad_base_db': max(-70.0, min(-5.0, mic_db if mic_db == mic_db else -38.0)),   # NaN -> the default
         'wake_threshold': round(max(0.05, min(0.9, wake_th if wake_th == wake_th else 0.25)), 3),
+        'vad_floor_db': floor_margin(floor_db),   # R8: 0..20, NaN and anything under 3 dB = 0 (off)
         'wake_engine': 'transcript' if str(get('wake_engine', 'RIDE_WAKE_ENGINE', 'sherpa')).strip().lower()
                        == 'transcript' else 'sherpa',
         'cue_dir': str(get('cue_dir', 'RIDE_CUE_DIR', '')) or None,
@@ -300,6 +344,8 @@ class RideAdapter(BasePlatformAdapter):
         self._streams: dict[int, Any] = {}         # id(StreamingTTSHandle) -> core PCM stream
         self._seq = 0
         self._boot = uuid.uuid4().hex[:6]
+        self._cron_quiet_until = 0.0              # R7: a silenced cron's audio attachment arrives right after its text
+        self._title_ids: collections.deque = collections.deque(maxlen=8)   # R7: the phone reset's own /title
         self._reset_ids: collections.deque = collections.deque(maxlen=8)   # message ids of the phone's own /new
         self._reset_waiting: Optional[asyncio.Future] = None   # set by the on_session_reset hook for the Ride lane
         # /new may spend up to 30 s on agent cleanup. Worst case 5 (idle) + 15 (card) + 5 (idle) + 32 (/new) = 57 s,
@@ -450,7 +496,46 @@ class RideAdapter(BasePlatformAdapter):
         finally:
             if self._reset_waiting is done:
                 self._reset_waiting = None
+        task = asyncio.ensure_future(self._title_new_session(source))   # R7: never delays reset_done
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
         return {'ok': True, 'old': info.get('old'), 'new': info.get('new')}
+
+    async def _title_new_session(self, source, title=None, attempt=1) -> None:
+        """R7: name the fresh session Ride-YYYY-MM-DD-HHMM through an ordinary inbound ``/title`` (the gateway's own
+        command, user provenance, so the automatic titler leaves it alone). Runs as a background task after the reset
+        (never on its path); its reply is dropped, never spoken. A title already taken (two resets in one minute) is
+        retried as -2, -3. Best effort: a failure never fails the reset or the next turn."""
+        title = title or ride_session_title()
+        self._seq += 1
+        mid = f'ride-{self._boot}-title{self._seq}'
+        try:
+            src = self.build_source(chat_id=source.chat_id, chat_name='Ride', chat_type='dm', user_id=self.user_id,
+                                    user_name=source.user_name, message_id=mid)
+            event = MessageEvent(text='/title ' + title, message_type=MessageType.TEXT, source=src,
+                                 message_id=mid, user_id=self.user_id, user_name=src.user_name)
+            self._title_ids.append((mid, source, title, attempt))
+            await self._wait_session_idle(event)
+            await self.handle_message(event)
+        except Exception as e:
+            log.warning('ride: reset: titling the new session failed: %s', redact(repr(e))[:160])
+
+    def _title_reply(self, reply_to: str, content: str) -> bool:
+        """R7: the gateway's answer to our /title. Never spoken. 'already in use' -> retry with a suffix."""
+        for rec in list(self._title_ids):
+            mid, source, title, attempt = rec
+            if mid != reply_to:
+                continue
+            self._title_ids.remove(rec)
+            text = str(content or '')
+            if 'already in use' in text and attempt < 4:
+                base = title.rsplit('-', 1)[0] if attempt > 1 else title
+                task = asyncio.ensure_future(self._title_new_session(source, f'{base}-{attempt + 1}', attempt + 1))
+                self._bg_tasks.add(task)
+                task.add_done_callback(self._bg_tasks.discard)
+            log.info('ride: reset: /title %s answered (%d chars, not spoken)', title, len(text))
+            return True
+        return False
 
     # ------------------------------------------------------------ the Ride Summary card at a reset (public path)
     async def _post_summary_card(self, source, cancel) -> None:
@@ -576,6 +661,8 @@ class RideAdapter(BasePlatformAdapter):
             # The Ride Summary card turn at a reset: stored in the old session by the gateway, never spoken.
             log.info('ride: reset: Ride Summary card reply kept off the phone (%d chars)', len(content or ''))
             return SendResult(success=True, message_id=f'ride-card-{uuid.uuid4().hex[:10]}')
+        if reply_to and self._title_reply(reply_to, content):
+            return SendResult(success=True, message_id=f'ride-title-{uuid.uuid4().hex[:10]}')
         if reply_to and reply_to in self._reset_ids:
             # A reply to the phone's own /new: the gateway's reset banner (or its error text). Never spoken.
             self._reset_reply(reply_to, content)
@@ -589,6 +676,8 @@ class RideAdapter(BasePlatformAdapter):
                 return SendResult(success=True, message_id=f'ride-heard-{uuid.uuid4().hex[:10]}')
         notice = _notice_kind(metadata, content)
         if notice:
+            if notice == 'cron':
+                self._cron_quiet_until = time.monotonic() + 60.0   # its attachments follow without a job_id
             core.internal_notice(notice, content)
             return SendResult(success=True, message_id=f'ride-review-{uuid.uuid4().hex[:10]}')
         # Engine hermes: the agent's own words are already being spoken by Hermes's streaming TTS; the text is
@@ -619,6 +708,12 @@ class RideAdapter(BasePlatformAdapter):
         core = self.core
         if core is None:
             return SendResult(success=False, error='ride platform not connected', retryable=True)
+        if (metadata or {}).get('job_id') and _notice_kind(metadata, '') == 'cron' or (
+                not reply_to and core.active is None and time.monotonic() < self._cron_quiet_until):
+            # R7: a cron's audio (MEDIA:) carries no job_id; it follows the silenced text with no reply anchor and
+            # no turn running. Not played; logged like the text.
+            core.internal_notice('cron', caption or '')
+            return SendResult(success=True, message_id=f'ride-cron-{uuid.uuid4().hex[:10]}')
         try:
             if os.path.getsize(audio_path) > _MAX_VOICE_FILE:
                 return SendResult(success=False, error='audio file too large for the phone link')

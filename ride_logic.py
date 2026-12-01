@@ -369,6 +369,25 @@ def pcm_to_wav(pcm, sample_rate=16000):
     return wav_bytes(bytes(pcm), sample_rate, 1, 2)
 
 
+def pcm_levels(pcm, frame_bytes=640):
+    """R7-E: the level of a PCM16 mono buffer as dBFS of its 20 ms frames (the page's VAD unit): median, 90th
+    percentile (the louder syllables, what a VAD bar must sit under) and the loudest frame. Empty -> {}."""
+    import array
+    import math
+    data = bytes(pcm)
+    dbs = []
+    for i in range(0, len(data) - frame_bytes + 1, frame_bytes):
+        a = array.array('h')
+        a.frombytes(data[i:i + frame_bytes])
+        s = sum(v * v for v in a) / (len(a) * 32768.0 * 32768.0)
+        dbs.append(10 * math.log10(s + 1e-12))
+    if not dbs:
+        return {}
+    dbs.sort()
+    pick = lambda q: round(float(dbs[min(len(dbs) - 1, int(q * (len(dbs) - 1) + 0.5))]), 1)
+    return {'db_p50': pick(0.5), 'db_p90': pick(0.9), 'peak_db': round(float(dbs[-1]), 1)}
+
+
 # R4-1: the gateway's transcript echo (locale key gateway.voice.transcript_echo_short, the same in every shipped locale:
 # '\U0001f399\ufe0f "{text}"'), sent through the adapter's send() right after it transcribed an inbound voice clip
 _ECHO = re.compile('^\\s*\U0001f399\ufe0f?\\s*"(.*)"\\s*$', re.S)
