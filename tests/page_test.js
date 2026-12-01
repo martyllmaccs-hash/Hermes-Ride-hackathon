@@ -21,6 +21,8 @@ async function main() {
   await tick(400);                       // sherpa: no Worker here -> transcript fallback
   const hellos = page.sent.filter(m => m.t === 'hello');
   eq('hello v2 with caps', [hellos[0].v, hellos[0].ride.startsWith('ride-')], [2, true]);
+  // 0.4.1: the phone's UTC offset in minutes east (session titles in the rider's own local time)
+  eq('hello carries the phone UTC offset', hellos.map(h => h.tzo), hellos.map(() => -new Date().getTimezoneOffset()));
   eq('fallback engine reported', hellos[hellos.length - 1].caps, {wake: 'transcript', stt: 'phone'});
   eq('wake-ready note', /^wake ready: transcript/m.test(els.diag.textContent), true);
   for (let i = 0; i < 50; i++) workletPort.onmessage({data: frame(-70)});      // silence: nothing happens

@@ -16,6 +16,7 @@ import collections
 import dataclasses
 import html
 import importlib.util
+import json
 import logging
 import mimetypes
 import os
@@ -53,20 +54,119 @@ _MAX_VOICE_FILE = 8 << 20
 _REVIEW_LINE = re.compile('^\\s*\U0001f4be')
 
 
-def _cron_meant_for_ride(job_id) -> bool:
-    """R7: True when the scheduled job names Ride as its target: deliver lists 'ride' / 'ride:<chat>', or 'origin'
-    with a job created from a Ride turn (a reminder the rider set on the bike). A fan-out ('all') or a job for
-    another platform is not. Unknown (no cron module, job gone, unreadable) counts as not meant for Ride."""
+# 0.4.1 (catalog rule 9): which cron jobs may speak in the helmet, without reading Hermes's private job store. Cron
+# delivery metadata carries only ``job_id``, and Hermes has no cron plugin hook, so Ride learns its jobs where they
+# are made: the public ``post_tool_call`` hook on the agent's cron tool (``cronjob_manage``; ``cronjob`` before it was
+# renamed) carries the call's args and its JSON result. A job is Ride's when its ``deliver`` names ``ride`` /
+# ``ride:<chat>``, or is ``origin`` and it was created in a Ride session (a reminder set on the bike). Its id is kept
+# in plugin-data/hermes-ride/cron_ride_jobs.json; a job the agent removes or repoints away from Ride is forgotten.
+# Edits made outside an agent tool call (the ``hermes cron`` CLI, a UI, jobs.json by hand) are not seen: a known job
+# repointed there keeps speaking until the agent touches it again (0.4.0 re-read the job at delivery).
+# Unknown ids are silent: jobs made before 0.4.1, or outside an agent turn (the ``hermes cron`` CLI), stay quiet
+# in the helmet until the agent creates them again or sets their deliver to include ``ride``.
+_CRON_TOOLS = ('cronjob_manage', 'cronjob')   # Hermes maps the legacy 'cronjob' alias before the hook; kept as insurance
+_CRON_FILE = 'cron_ride_jobs.json'
+_CRON_MAX = 500
+_CRON_LOCK = threading.Lock()   # threads in this process; fcntl.flock on a sidecar file covers other processes
+
+
+def _cron_store_path():
+    from plugins.plugin_storage import plugin_data_dir      # follows the active profile on every call
+    return plugin_data_dir(PLUGIN_NAME) / _CRON_FILE
+
+
+def _cron_parse(f) -> list:
+    jobs = (json.load(f) or {}).get('jobs')
+    return [str(j) for j in jobs if isinstance(j, (str, int)) and not isinstance(j, bool)] \
+        if isinstance(jobs, list) else []
+
+
+def _cron_ids() -> list:
+    """The known Ride job ids; anything unreadable reads as none (silent), never an exception into a delivery."""
     try:
-        from cron.jobs import get_job
-        job = get_job(str(job_id)) or {}
+        with open(_cron_store_path(), encoding='utf-8') as f:
+            return _cron_parse(f)
     except Exception:
-        return False
-    targets = [x.strip().lower() for x in str(job.get('deliver') or '').split(',') if x.strip()]
-    if any(x == 'ride' or x.startswith('ride:') for x in targets):
-        return True
-    origin = job.get('origin') if isinstance(job.get('origin'), dict) else {}
-    return 'origin' in targets and str(origin.get('platform') or '').lower() == 'ride'
+        return []
+
+
+def _cron_remember(job_id: str, keep: bool) -> None:
+    job_id = str(job_id or '').strip()[:128]
+    if not job_id:
+        return
+    try:
+        import fcntl, tempfile
+        path = _cron_store_path()
+        with _CRON_LOCK, open(path.with_name(path.name + '.lock'), 'a') as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            try:
+                with open(path, encoding='utf-8') as f:
+                    ids = _cron_parse(f)
+            except FileNotFoundError:
+                ids = []
+            # any other read error raises: never overwrite a list we could not read
+            if (job_id in ids) == keep:
+                return      # no change, no write, no log
+            ids = [j for j in ids if j != job_id] + ([job_id] if keep else [])
+            fd, tmp = tempfile.mkstemp(prefix=path.name + '.', suffix='.tmp', dir=str(path.parent))
+            try:
+                with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                    json.dump({'jobs': ids[-_CRON_MAX:]}, f)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+    except Exception as e:
+        log.warning('ride: cron job list not saved: %s', redact(repr(e))[:160])
+        return
+    log.info('ride: cron job %s %s', job_id[:12], 'may speak in the helmet' if keep else 'stays silent here')
+
+
+def _cron_meant_for_ride(job_id) -> bool:
+    """True when the job is known to be Ride's (learned when the agent created or updated it). Unknown = silent."""
+    return bool(job_id) and str(job_id) in _cron_ids()
+
+
+def _cron_targets(deliver) -> tuple:
+    """(names Ride, includes origin) for a job's deliver string."""
+    targets = [x.strip().lower() for x in str(deliver or '').split(',') if x.strip()]
+    return any(x == 'ride' or x.startswith('ride:') for x in targets), 'origin' in targets
+
+
+def learn_cron_job(tool_name, args, result, from_ride: bool) -> None:
+    """The ``post_tool_call`` side of the cron filter: remember or forget a job id from the cron tool's own result
+    (create / update / remove). Anything else, a failed call or an unreadable result, changes nothing."""
+    if str(tool_name or '') not in _CRON_TOOLS or not isinstance(args, dict):
+        return
+    action = str(args.get('action') or '').strip().lower()
+    if action not in ('create', 'update', 'remove'):
+        return
+    try:
+        res = json.loads(result) if isinstance(result, (str, bytes)) else result
+    except ValueError:
+        return
+    if not isinstance(res, dict) or res.get('success') is not True:
+        return
+    job = res.get('job') if isinstance(res.get('job'), dict) else {}
+    if action == 'remove':
+        gone = res.get('removed_job') if isinstance(res.get('removed_job'), dict) else {}
+        _cron_remember(gone.get('id'), False)
+        return
+    job_id = res.get('job_id') or job.get('job_id')
+    if not job_id:
+        return
+    named, origin = _cron_targets(job.get('deliver', res.get('deliver')))
+    if action == 'create':
+        _cron_remember(job_id, named or (origin and from_ride))
+    elif named:
+        _cron_remember(job_id, True)
+    elif not origin:   # update away from Ride; an origin job keeps whatever was learned when it was made
+        _cron_remember(job_id, False)
 
 
 def _notice_kind(metadata: Optional[dict], content: str) -> Optional[str]:
@@ -83,16 +183,20 @@ def _notice_kind(metadata: Optional[dict], content: str) -> Optional[str]:
     return None
 
 
-def ride_session_title(when=None, tz=None) -> str:
-    """R7: the uniform title of a new Ride session, Ride-YYYY-MM-DD-HHMM in Hermes's configured local time (the
-    host's clock otherwise). Sorts by date in any session list."""
+def rider_tz(minutes_east):
+    """0.4.1: the phone's UTC offset (minutes east of UTC, sent in its hello) as a tzinfo; None when absent or not a
+    real offset (whole minutes, -14 h to +14 h)."""
     import datetime
-    if tz is None:
-        try:
-            from hermes_time import get_timezone
-            tz = get_timezone()
-        except Exception:
-            tz = None
+    if isinstance(minutes_east, bool) or not isinstance(minutes_east, int) or not -840 <= minutes_east <= 840:
+        return None
+    return datetime.timezone(datetime.timedelta(minutes=minutes_east))
+
+
+def ride_session_title(when=None, tz=None) -> str:
+    """R7: the uniform title of a new Ride session, Ride-YYYY-MM-DD-HHMM. 0.4.1: in the rider's local time from the
+    phone's clock (``tz``, see ``rider_tz``); the host's clock when the phone sent none (a container is often UTC).
+    Sorts by date in any session list."""
+    import datetime
     when = when or datetime.datetime.now(datetime.timezone.utc)
     local = when.astimezone(tz) if tz is not None else when.astimezone()
     return local.strftime('Ride-%Y-%m-%d-%H%M')
@@ -506,7 +610,7 @@ class RideAdapter(BasePlatformAdapter):
         command, user provenance, so the automatic titler leaves it alone). Runs as a background task after the reset
         (never on its path); its reply is dropped, never spoken. A title already taken (two resets in one minute) is
         retried as -2, -3. Best effort: a failure never fails the reset or the next turn."""
-        title = title or ride_session_title()
+        title = title or ride_session_title(tz=rider_tz(getattr(self.core, 'rider_tzo', None)))
         self._seq += 1
         mid = f'ride-{self._boot}-title{self._seq}'
         try:
@@ -810,7 +914,8 @@ class RideAdapter(BasePlatformAdapter):
 # ``platform`` and teach us the ride session ids (the Raft pattern); pre/post_tool_call carry only session_id.
 # Each learned session is bound to the one adapter (core) that owns it, and events carry the Hermes turn_id, so a
 # ride event never reaches another profile's core or a later turn (AUD-V2-13).
-# The hooks read the tool *name* and token counts, never tool args or results, and only send state frames.
+# The hooks read the tool *name* and token counts, never tool args or results, and only send state frames; the one
+# exception is the agent's own cron tool, whose job id and deliver target are read to learn Ride's cron jobs (0.4.1).
 _ADAPTERS: 'weakref.WeakSet[RideAdapter]' = weakref.WeakSet()
 _RIDE_SESSIONS: 'collections.OrderedDict[str, weakref.ref]' = collections.OrderedDict()   # session -> owner
 _HOOK_LOCK = threading.Lock()
@@ -876,7 +981,13 @@ def _on_pre_tool_call(**kwargs) -> None:
 
 
 def _on_post_tool_call(**kwargs) -> None:
-    _to_core(_owner(kwargs), 'on_tool_done', str(kwargs.get('tool_name') or '')[:64], _turn_id(kwargs))
+    owner = _owner(kwargs)
+    _to_core(owner, 'on_tool_done', str(kwargs.get('tool_name') or '')[:64], _turn_id(kwargs))
+    if str(kwargs.get('tool_name') or '') in _CRON_TOOLS:   # 0.4.1: the cron filter (see learn_cron_job)
+        try:
+            learn_cron_job(kwargs.get('tool_name'), kwargs.get('args'), kwargs.get('result'), owner is not None)
+        except Exception as e:
+            log.warning('ride: cron hook failed: %s', redact(repr(e))[:160])
 
 
 def _on_post_api_request(**kwargs) -> None:

@@ -54,7 +54,7 @@ class Page(unittest.TestCase):
         self.check('live_test.js', 63)
 
     def test_page_glue(self):                     # index.html scripts in node: fallback, probe, token, wake, reply
-        self.check('page_test.js', 27)
+        self.check('page_test.js', 28)
 
     def test_page_startup_after_motion(self):     # tap 2 removes setup before asynchronous wake completion
         self.check('page_startup_test.js', 28)

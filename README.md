@@ -135,6 +135,22 @@ edges and telemetry, not your audio.
   at the ride later. Nothing is summarised unless you say yes. Never spoken; skipped for a session with no turns; it
   costs one short model turn, and after 15 s without an answer that turn is cancelled and the reset goes on. Off with
   `summary_prompt: false` (`RIDE_SUMMARY_PROMPT`). What *Yes* produces: see *Ride Summary* below.
+- **Session titles**: after a reset the new session is titled `Ride-YYYY-MM-DD-HHMM` through an ordinary `/title`,
+  in the background (never spoken; a title already taken gets `-2`). The time is the phone's own local time: the
+  page sends its UTC offset in its hello. A client that sends none (the native iOS app for now) gets the server's
+  clock, which is UTC in most containers.
+- **Scheduled jobs (cron) in the helmet**: a job is spoken only when Ride knows it is meant for Ride: its `deliver`
+  names `ride` (or `ride:<chat>`), or it is `origin` and it was set up in a Ride session ("remind me in 20 minutes"
+  on the bike). Ride learns this when your agent creates or updates the job with its cron tool (the
+  `post_tool_call` hook) and keeps the job ids in `plugin-data/hermes-ride/cron_ride_jobs.json`. Everything else is
+  silent here, its audio attachment too, and still reaches your other platforms: fan-out (`deliver: all`), jobs for
+  other platforms, **jobs made before 0.4.1, and jobs made with the `hermes cron` CLI** (no agent turn, so no hook).
+  To hear such a job in the helmet, ask your agent to set its `deliver` to include `ride` (for example
+  `origin,ride`), or create it again from a Ride session.
+  The list changes only through the agent's cron tool: a job the agent repoints away from Ride or removes is
+  forgotten, but an edit made with the CLI, a UI or by hand is not seen, so a known Ride job repointed that way
+  (to `all`, say) keeps speaking until the agent updates or removes it. A reminder created by a subagent of a Ride
+  turn (its own session) is not known either.
 - **Setup screens** (WP7): one tap on the pulsing orb starts everything (audio, mic, motion, GPS, link), no
   instruction text; the key form for a new browser shows the same orb above it.
 - **Conversation window**: after an answer the mic stays open for 15 s (longer while you are still speaking), so follow-ups need no wake word. While Lana is thinking the page plays a soft repeating "doo, doo" (the Hermes voice-mode "thinking" blubs): first one `tone_first_s` (default 1.2 s, `RIDE_TONE_FIRST_S`, 0 to 30) after the thinking cue, so a quick answer never hears it, then one every 4 to 6 s until the reply starts (no spoken "still working", no separate extended state).
@@ -613,7 +629,9 @@ rendered once with `tools/render_status_clips.py`.
   with the key can talk to your agent as `rider` and reset its Ride conversation: treat it like a password.
 - **Hooks**: `pre_llm_call`, `pre_tool_call`, `post_tool_call`, `post_api_request`, `on_session_reset`. They act only
   for ride sessions, read only the tool **name**, token counts and the reset's session ids (never tool arguments or
-  results), and only send state frames.
+  results), and only send state frames. One exception, in every session: for the agent's cron tool
+  (`cronjob_manage`), `post_tool_call` reads the action, the job id and its `deliver` target from the call and its
+  result, to keep the list of cron jobs allowed to speak in the helmet (nothing else of the job is kept).
 - **Reads outside its own data**: Hermes's `config.yaml` via `hermes_cli.config.load_config` (`tts.*`,
   `approvals.timeout`, and `stt.providers.whistle.command` for the default Whistle interpreter and weights paths
   only); audio files Hermes hands to `send_voice`.
@@ -622,7 +640,7 @@ rendered once with `tools/render_status_clips.py`.
   context like any other turn. The card's *Yes* button sends a prompt that asks that session's agent to run
   `tools/ride_character.py` over the ride logs (read-only) and to answer in chat.
 - **Writes** under `<hermes home>/plugin-data/hermes-ride/`: `summaries/card-<id>.html` (the card's yes/no
-  widget), `whistle/` (Whistle only: one temporary WAV per phrase, deleted after it), `logs/turns.jsonl` (turns, transcripts, dropped
+  widget), `cron_ride_jobs.json` (ids of cron jobs meant for Ride, at most 500), `whistle/` (Whistle only: one temporary WAV per phrase, deleted after it), `logs/turns.jsonl` (turns, transcripts, dropped
   utterances, usage, ride summaries; rotated 5 MB × 3) and `rides/<ride>.jsonl` (the 1 Hz ride logs; not rotated —
   delete old rides yourself), and next to each `rides/<ride>.hz30.jsonl` (round 4: the whole ride at 30 Hz in chunks
   of up to 30 s, one per line: start time, forward/lateral G, lean, pitch and yaw rate, no position; about 2.2 MB per

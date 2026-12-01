@@ -922,6 +922,56 @@ class ResetLane(unittest.IsolatedAsyncioTestCase):
         tz = datetime.timezone(datetime.timedelta(hours=11))
         self.assertEqual(adapter.ride_session_title(when, tz), 'Ride-2026-11-30-1942')
 
+    # ---- 0.4.1 (catalog rule 9): the title's local time is the phone's clock, not Hermes's private hermes_time
+    def test_the_title_uses_the_phones_utc_offset(self):
+        import datetime
+        when = datetime.datetime(2026, 11, 30, 8, 42, tzinfo=datetime.timezone.utc)
+        self.assertEqual(adapter.ride_session_title(when, adapter.rider_tz(660)), 'Ride-2026-11-30-1942')   # UTC+11
+        self.assertEqual(adapter.ride_session_title(when, adapter.rider_tz(-300)), 'Ride-2026-11-30-0342')  # UTC-5
+        self.assertEqual(adapter.ride_session_title(when, adapter.rider_tz(330)), 'Ride-2026-11-30-1412')   # UTC+5:30
+
+    def test_no_or_a_bad_phone_offset_falls_back_to_the_host_clock(self):
+        import datetime
+        for bad in (None, '660', 841, -841, 1.5, True, float('nan')):
+            self.assertIsNone(adapter.rider_tz(bad), bad)
+        when = datetime.datetime(2026, 11, 30, 8, 42, tzinfo=datetime.timezone.utc)
+        self.assertEqual(adapter.ride_session_title(when, None), when.astimezone().strftime('Ride-%Y-%m-%d-%H%M'))
+
+    async def test_the_new_session_is_titled_in_the_phones_local_time(self):
+        import datetime
+        ws, epoch = await self.page()
+        await ws.send_json({'t': 'hello', 'v': 2, 'ua': 'test', 'caps': {'wake': 'transcript', 'stt': 'phone'},
+                            'tzo': 660})
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.a.core.rider_tzo, 660)
+        fixed = datetime.datetime(2026, 11, 30, 8, 42, tzinfo=datetime.timezone.utc)
+        real = adapter.ride_session_title
+        with mock.patch.object(adapter, 'ride_session_title', lambda when=None, tz=None: real(when or fixed, tz)):
+            await ws.send_json({'t': 'reset', 'epoch': epoch})
+            m = await self.answer(ws)
+            self.assertEqual(m['t'], 'reset_done')
+            for _ in range(100):
+                if any(e.text.startswith('/title') for e in self.gw.events):
+                    break
+                await asyncio.sleep(0.02)
+        (ev,) = [e for e in self.gw.events if e.text.startswith('/title')]
+        self.assertEqual(ev.get_command_args(), 'Ride-2026-11-30-1942')
+
+    async def test_a_bad_offset_in_the_hello_is_ignored(self):
+        ws, epoch = await self.page()
+        for bad in ('660', 5000, None, [660]):
+            await ws.send_json({'t': 'hello', 'v': 2, 'ua': 'test', 'caps': {}, 'tzo': bad})
+        await asyncio.sleep(0.05)
+        self.assertIsNone(self.a.core.rider_tzo)
+
+    async def test_a_later_hello_without_an_offset_keeps_the_known_one(self):
+        ws, epoch = await self.page()
+        await ws.send_json({'t': 'hello', 'v': 2, 'ua': 'test', 'caps': {}, 'tzo': 660})
+        await ws.send_json({'t': 'hello', 'v': 2, 'ua': 'test', 'caps': {}})
+        await ws.send_json({'t': 'hello', 'v': 2, 'ua': 'test', 'caps': {}, 'tzo': '600'})
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.a.core.rider_tzo, 660)
+
     # ---- R7: cron deliveries never reach the helmet
     async def test_a_cron_delivery_is_not_spoken(self):
         r = await self.a.send('ride', 'UFC odds snapshot: 14 fights, 3 moved', metadata={'job_id': 'j1', 'notify': True})
@@ -933,21 +983,105 @@ class ResetLane(unittest.IsolatedAsyncioTestCase):
         await self.a.send('ride', 'An ordinary reply.')
         self.assertEqual(self.said, ['An ordinary reply.'])
 
-    def fake_jobs(self, jobs):
-        import types
-        from unittest import mock
-        m = types.ModuleType('cron.jobs')
-        m.get_job = lambda jid: jobs.get(jid)
-        return mock.patch.dict(sys.modules, {'cron': types.ModuleType('cron'), 'cron.jobs': m})
+    # 0.4.1 (catalog rule 9): no cron.jobs lookup. A job is known to be for Ride when it was created or updated by
+    # the agent's cronjob tool (public post_tool_call hook: args + result) with a Ride target, or with deliver
+    # 'origin' from a Ride session. Unknown ids stay silent.
+    def cron_tool(self, action, result, args=None, ride=True, tool='cronjob_manage'):
+        import json, weakref
+        sid = 's-ride-cron' if ride else 's-desktop-cron'
+        if ride:
+            adapter._RIDE_SESSIONS[sid] = weakref.ref(self.a)
+        adapter._on_post_tool_call(tool_name=tool, args=dict(args or {}, action=action),
+                                   result=json.dumps(result), session_id=sid, turn_id='t1', status='ok')
+
+    def created(self, jid, deliver):
+        return {'success': True, 'job_id': jid, 'name': jid, 'deliver': deliver,
+                'job': {'job_id': jid, 'name': jid, 'deliver': deliver}}
 
     async def test_a_cron_the_rider_set_up_from_ride_is_spoken(self):   # 'remind me in 20 minutes' on the bike
-        with self.fake_jobs({'mine': {'deliver': 'origin', 'origin': {'platform': 'ride', 'chat_id': 'ride'}},
-                             'aimed': {'deliver': 'ride:ride'},
-                             'fan': {'deliver': 'origin,all', 'origin': {'platform': 'telegram'}}}):
-            await self.a.send('ride', 'Reminder: fuel up.', metadata={'job_id': 'mine'})
-            await self.a.send('ride', 'Aimed at Ride.', metadata={'job_id': 'aimed'})
-            await self.a.send('ride', 'Odds table.', metadata={'job_id': 'fan'})
-        self.assertEqual(self.said, ['Reminder: fuel up.', 'Aimed at Ride.'])
+        self.cron_tool('create', self.created('mine', 'origin'), {'deliver': 'origin'})
+        self.cron_tool('create', self.created('aimed', 'ride:ride'), ride=False)     # aimed at Ride from anywhere
+        self.cron_tool('create', self.created('both', 'telegram,ride'), ride=False, tool='cronjob')
+        self.cron_tool('create', self.created('fan', 'origin,all'), ride=False)      # fan-out from Telegram
+        self.cron_tool('create', self.created('desk', 'origin'), ride=False)         # origin is the Desktop
+        for jid in ('mine', 'aimed', 'both', 'fan', 'desk', 'never-seen'):
+            await self.a.send('ride', f'Job {jid}.', metadata={'job_id': jid})
+        self.assertEqual(self.said, ['Job mine.', 'Job aimed.', 'Job both.'])
+
+    async def test_a_ride_session_fan_out_is_still_silent(self):
+        self.cron_tool('create', self.created('fan', 'all'), {'deliver': 'all'})
+        await self.a.send('ride', 'Odds table.', metadata={'job_id': 'fan'})
+        self.assertEqual(self.said, [])
+
+    async def test_a_removed_or_repointed_job_is_forgotten(self):
+        self.cron_tool('create', self.created('a', 'origin'))
+        self.cron_tool('create', self.created('b', 'ride'))
+        self.cron_tool('remove', {'success': True, 'removed_job': {'id': 'a', 'name': 'a'}}, {'job_id': 'a'})
+        self.cron_tool('update', {'success': True, 'job': {'job_id': 'b', 'deliver': 'all'}}, {'job_id': 'b',
+                                                                                              'deliver': 'all'})
+        await self.a.send('ride', 'A.', metadata={'job_id': 'a'})
+        await self.a.send('ride', 'B.', metadata={'job_id': 'b'})
+        self.assertEqual(self.said, [])
+
+    async def test_an_update_keeps_or_learns_a_ride_job(self):
+        self.cron_tool('create', self.created('k', 'origin'))
+        self.cron_tool('update', {'success': True, 'job': {'job_id': 'k', 'deliver': 'origin'}}, {'job_id': 'k',
+                       'schedule': 'every 2h'}, ride=False)                    # a schedule change from the desk
+        self.cron_tool('update', {'success': True, 'job': {'job_id': 'old', 'deliver': 'origin,ride'}},
+                       {'job_id': 'old', 'deliver': 'origin,ride'}, ride=False)   # an old job re-saved for Ride
+        self.cron_tool('update', {'success': True, 'job': {'job_id': 'o2', 'deliver': 'origin'}},
+                       {'job_id': 'o2'})          # an unknown origin job: its origin can't be read publicly
+        for jid in ('k', 'old', 'o2'):
+            await self.a.send('ride', f'Job {jid}.', metadata={'job_id': jid})
+        self.assertEqual(self.said, ['Job k.', 'Job old.'])
+
+    async def test_failed_or_foreign_tool_results_learn_nothing(self):
+        import json
+        self.cron_tool('create', {'success': False, 'error': 'bad schedule', 'job_id': 'x'})
+        self.cron_tool('create', self.created('y', 'ride'), tool='todo_list')
+        adapter._on_post_tool_call(tool_name='cronjob_manage', args={'action': 'create'}, result='not json',
+                                   session_id='s-ride-cron')
+        adapter._on_post_tool_call(tool_name='cronjob_manage', args=None, result=None, session_id='s-ride-cron')
+        adapter._on_post_tool_call(tool_name='cronjob_manage', args={'action': 'create'},
+                                   result=json.dumps(['x']), session_id='s-ride-cron')
+        for jid in ('x', 'y'):
+            await self.a.send('ride', f'Job {jid}.', metadata={'job_id': jid})
+        self.assertEqual(self.said, [])
+
+    async def test_known_ride_jobs_survive_a_restart(self):
+        self.cron_tool('create', self.created('keep', 'origin'))
+        path = os.path.join(self._tmp.name, 'plugin-data', 'hermes-ride', 'cron_ride_jobs.json')
+        self.assertTrue(os.path.isfile(path))
+        import json
+        with open(path) as f:
+            self.assertEqual(json.load(f)['jobs'], ['keep'])
+        self.assertTrue(adapter._cron_meant_for_ride('keep'))      # read from the file on every delivery
+        self.assertFalse(adapter._cron_meant_for_ride('other'))
+
+    async def test_an_unreadable_job_list_is_never_overwritten(self):   # review: a bad read must not wipe it
+        self.cron_tool('create', self.created('keep', 'ride'))
+        path = os.path.join(self._tmp.name, 'plugin-data', 'hermes-ride', 'cron_ride_jobs.json')
+        with open(path, 'w') as f:
+            f.write('{"jobs": ["keep"')                            # torn by someone else
+        self.cron_tool('create', self.created('new', 'ride'))
+        with open(path) as f:
+            self.assertEqual(f.read(), '{"jobs": ["keep"')
+        self.assertFalse(adapter._cron_meant_for_ride('keep'))     # unreadable = silent, no exception
+        await self.a.send('ride', 'Job keep.', metadata={'job_id': 'keep'})
+        self.assertEqual(self.said, [])
+        left = [n for n in os.listdir(os.path.dirname(path)) if n.endswith('.tmp')]
+        self.assertEqual(left, [])
+
+    async def test_a_cron_call_that_changes_nothing_writes_nothing(self):
+        path = os.path.join(self._tmp.name, 'plugin-data', 'hermes-ride', 'cron_ride_jobs.json')
+        self.cron_tool('create', self.created('desk', 'origin'), ride=False)   # not Ride's, not known: no file
+        self.cron_tool('remove', {'success': True, 'removed_job': {'id': 'desk'}}, {'job_id': 'desk'}, ride=False)
+        self.assertFalse(os.path.exists(path))
+        self.cron_tool('create', self.created('k', 'ride'))
+        before = os.stat(path).st_mtime_ns
+        import time; time.sleep(0.01)
+        self.cron_tool('update', {'success': True, 'job': {'job_id': 'k', 'deliver': 'ride'}}, {'job_id': 'k'})
+        self.assertEqual(os.stat(path).st_mtime_ns, before)
 
     async def test_a_silenced_crons_audio_is_not_played(self):   # MEDIA: attachments carry no job_id
         path = os.path.join(self._tmp.name, 'odds.mp3')

@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.4.1 (2026-12-01)
+
+### Public Hermes surfaces only (catalog rule 9)
+`hermes plugins validate` on 0.4.0 flagged two private core imports, both added in 0.4.0. Both are gone. The rule
+is the same for jobs the agent makes and for resets from a current page; the differences are listed below.
+- **Session titles without `hermes_time`**: the page sends the phone's UTC offset (`tzo`, minutes east) in its hello,
+  and the new session's `Ride-YYYY-MM-DD-HHMM` title uses it: the rider's own local time, no setting. A client that
+  sends none (the native iOS app until its hello carries `tzo`, or a page cached from before the update) gets the
+  server's clock, UTC in most containers, where 0.4.0 used Hermes's configured timezone. The phone's last valid
+  offset is kept until it sends another.
+- **Cron filter without `cron.jobs`**: Ride learns which jobs are meant for it when the agent creates, updates or
+  removes them with its cron tool (public `post_tool_call` hook: the call's action, job id and `deliver`), and keeps
+  the ids in `plugin-data/hermes-ride/cron_ride_jobs.json`. Same rule as 0.4.0: `deliver` names `ride`, or `origin`
+  from a Ride session. **Cost:** jobs created before 0.4.1, or with the `hermes cron` CLI, are not known and stay
+  silent in the helmet (the other platforms still get them) until the agent sets their `deliver` to include `ride`
+  or creates them again from a Ride session. Silent is the safe direction for a helmet.
+  The other direction: a known Ride job repointed with the CLI or a UI (not through the agent) is not seen and keeps
+  speaking until the agent updates or removes it; 0.4.0 re-read the job at each delivery.
+- The list is written under a file lock through a unique temporary file, and an unreadable list is never
+  overwritten; a cron call that changes nothing writes nothing.
+- Docs: the README's hooks note now says that `post_tool_call` reads the cron tool's job id and target.
+
 ## 0.4.0 (2026-12-01)
 
 ### Voice at speed and the helmet (after the 0.3.0 rides)

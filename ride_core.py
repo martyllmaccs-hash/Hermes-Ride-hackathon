@@ -18,6 +18,8 @@ WebSocket protocol v2 (/ws, cookie-gated). Every server -> phone JSON frame carr
 the page drops all audio/turn state when the epoch changes and ignores JSON frames of any other epoch. Binary
 frames belong to the epoch of the socket they arrive on.
   phone -> server  {"t":"hello","v":2,"ua":..,"caps":{"wake":"sherpa|transcript","stt":"phone|server","wake_ms"?:int}}
+                   0.4.1: "tzo"?:int, the phone's UTC offset in minutes east (session titles in the rider's local
+                   time); kept in memory only, never logged
                    {"t":"wake","w":<wake name>,"score":0..1}       wake fired locally (the cue already played)
                    {"t":"vad","s":1|0,"at":ms}                 speech start/stop edges
                    {"t":"partial","text":..,"at":ms} / {"t":"committed","text":..,"lang":..,"at":ms,"stt_s":s}
@@ -361,6 +363,7 @@ class RideCore:
         self.reset_gateway = reset # WP6: the adapter's interrupt + /new (None: this core can't reset the conversation)
         self.resetting = None      # connection id of the reset in flight (intake is frozen meanwhile)
         self.reset_conns = set()   # connections that already reset: a replayed message can't reset twice
+        self.rider_tzo = None      # 0.4.1: the phone's UTC offset (minutes east) from its hello; None = host clock
         self.quiet_until = 0.0     # monotonic: until then a reply with no running turn is a straggler, not spoken
         self.mic_events = 0        # B1: {t:'mic'} events logged for the attached connection (cap MIC_EVENTS_MAX)
         self.live_backoff = rl.SttBackoff()   # R4-3: credential failures back off 5, 15, 60, 300 s
@@ -563,6 +566,9 @@ class RideCore:
             self.request_reset(d, cid)
         elif t == 'hello':
             caps = d.get('caps') if isinstance(d.get('caps'), dict) else {}
+            tzo = d.get('tzo')     # 0.4.1: the phone's clock for session titles (minutes east of UTC)
+            if isinstance(tzo, int) and not isinstance(tzo, bool) and -840 <= tzo <= 840:
+                self.rider_tzo = tzo
             self.caps = {k: rl.known(v, ('sherpa', 'transcript') if k == 'wake' else ('phone', 'server'))
                          for k, v in caps.items() if k in ('wake', 'stt')}
             if self.conn_stt in PHRASE_ENGINES:

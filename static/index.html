@@ -537,7 +537,8 @@ function sendHello() {
   if (wakeMs !== null) caps.wake_ms = wakeMs;
   const mms = hz30.motionMs();                         // R4-2: the measured native devicemotion interval, once known
   if (mms !== null) caps.motion_ms = mms;
-  send({t: 'hello', v: 2, ua: navigator.userAgent, ride: RIDE, caps});
+  // 0.4.1: tzo = the phone's UTC offset in minutes east, so the server titles a new session in the rider's local time
+  send({t: 'hello', v: 2, ua: navigator.userAgent, ride: RIDE, caps, tzo: 0 - new Date().getTimezoneOffset()});
 }
 function useEngine(name, eng) {
   engineName = name; wakeEngine = eng;
