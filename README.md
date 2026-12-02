@@ -164,15 +164,17 @@ edges and telemetry, not your audio.
   cross-check), per-minute G stats and events (hard braking < -0.6 G, acceleration > 0.4 G, lean > 40°, stopped
   > 2 min, GPS lost). Every turn gets a "since last turn" line (distance, speeds, max lean, events with times) and
   the path of the full 1 Hz ride log. **`/graph`** shows speed, lean and G over time.
-- **The whole ride at 30 Hz** (round 4, for trail braking): next to the unchanged 1 Hz record the page samples motion
-  continuously at 30 Hz from the first motion sample to the end of the ride (no trigger: the analysis finds the
-  corners and braking itself). Each sample is the mean of the native motion samples in its 1/30 s slot (iOS Safari:
-  about 60 Hz, so about two), in the calibrated bike frame: time offset, forward and lateral G (0.001 G), lean (0.1°),
-  pitch and yaw rate (0.1°/s); a slot with no native sample is skipped (the offsets show the gap); before the
+- **The whole ride at 60 Hz** (round 4 at 30 Hz, for trail braking; 0.4.2: 60 Hz): next to the unchanged 1 Hz record
+  the page records motion continuously from the first motion sample to the end of the ride (no trigger: the analysis
+  finds the corners and braking itself). Since 0.4.2 every native motion event is one sample at its own time (iOS
+  Safari: about 60 Hz; `hz: 60` in the chunk); older rides hold 30 Hz slot means (`hz: 30`), and the server keeps
+  both. The analysis counts time, not samples (its 'one sample' is 1/30 s at any rate), so both rates get the same
+  verdicts. Each sample is in the calibrated bike frame: time offset, forward and lateral G (0.001 G), lean (0.1°),
+  pitch and yaw rate (0.1°/s); a gap in the motion shows in the offsets; before the
   calibration settles its samples are marked (nulls) and skipped by the analysis. Samples go in chunks of up to 30 s
   (`{kind: 'hz30', ...}`, `RIDE_HZ30_DEFAULTS` in `static/telemetry.js`) through the same IndexedDB-backed outbox and
-  telemetry batches: about 20 bytes a sample, **~0.6 KB/s, about 2.2 MB per riding hour**. A batch carries at most 12
-  chunks (well under the 1 MB WebSocket frame); after a long signal gap the backlog drains batch by batch (the ack of
+  telemetry batches: about 20 bytes a sample, **~1.2 KB/s, about 4.4 MB per riding hour** at 60 Hz (half at 30 Hz).
+  A batch carries at most 6 chunks (well under the 1 MB WebSocket frame); after a long signal gap the backlog drains batch by batch (the ack of
   a full batch sends the next one at once). The hello reports the measured native motion interval as
   `caps.motion_ms` (after a reconnect: motion starts after the first hello) and every chunk carries it too.
 - **Usage**: per turn Scribe seconds (all audio sent, with or without a transcript), TTS characters and seconds,
@@ -512,8 +514,11 @@ marked *untested* has not been run with Ride.
       empty clip). This needs `stt_echo_transcripts` on; with it off every reply is spoken.
     - **Limits**: no partial text, and no text at all before the turn: the word-count and filler filters do not run
       (the agent gets every phrase that passed the length check), the wake word carried in by the pre-roll stays in
-      the agent's transcript (Ride strips it only from its own log), and a barge-in is judged by length: a phrase of
-      at least 1 s of speech that began while the reply played stops it. The `transcript` wake engine cannot open the
+      the agent's transcript (Ride strips it only from its own log), and a barge-in is judged by voiced time: the
+      page counts about 1 s of real voice while the reply plays (`hermes_barge_s`; frame by frame, short dips
+      allowed, a cough or bump never adds up) and she stops at once, before the phrase ends, with the done cue as the
+      'your turn' signal. What was said during the reply is only the interrupt: it is dropped (`dropped:
+      barge_only`), and you say it again after the cue. No barge-in while she asks a clarify question. The `transcript` wake engine cannot open the
       gate (it needs text): its probe is dropped (`dropped: no_wake_check`); use the default `sherpa` wake or the
       double tap. The transcription time of your provider is added to every turn. No Scribe seconds are counted.
 - **Not built**: **Apple native** (recognition on the phone): a phone-side engine next to `static/stt.js` would
@@ -642,10 +647,10 @@ rendered once with `tools/render_status_clips.py`.
 - **Writes** under `<hermes home>/plugin-data/hermes-ride/`: `summaries/card-<id>.html` (the card's yes/no
   widget), `cron_ride_jobs.json` (ids of cron jobs meant for Ride, at most 500), `whistle/` (Whistle only: one temporary WAV per phrase, deleted after it), `logs/turns.jsonl` (turns, transcripts, dropped
   utterances, usage, ride summaries; rotated 5 MB × 3) and `rides/<ride>.jsonl` (the 1 Hz ride logs; not rotated —
-  delete old rides yourself), and next to each `rides/<ride>.hz30.jsonl` (round 4: the whole ride at 30 Hz in chunks
-  of up to 30 s, one per line: start time, forward/lateral G, lean, pitch and yaw rate, no position; about 2.2 MB per
-  riding hour; malformed or oversize chunks are dropped and logged as `dropped: bad_hz30`; not rotated either). The
-  phone keeps its own copy of each ride, the 30 Hz chunks included, in IndexedDB.
+  delete old rides yourself), and next to each `rides/<ride>.hz30.jsonl` (the whole ride at 60 Hz, 30 Hz before 0.4.2, in chunks
+  of up to 30 s, one per line: start time, rate, forward/lateral G, lean, pitch and yaw rate, no position; about 4.4 MB
+  per riding hour; malformed or oversize chunks are dropped and logged as `dropped: bad_hz30`; not rotated either). The
+  phone keeps its own copy of each ride, the motion chunks included, in IndexedDB.
 - **Phone-side downloads**: the page loads only from your server (cues, clips, the wake engine and model in
   `static/vendor/`). Asset preparation (including the local build helper and upstream CMake dependency
   downloads) runs only when you explicitly run `tools/fetch_assets.sh`.

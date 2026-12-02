@@ -325,12 +325,19 @@ def read_hz30(paths):
     return out
 
 
-def _median3(x):
-    return [sorted(x[max(0, i - 1):i + 2])[len(x[max(0, i - 1):i + 2]) // 2] for i in range(len(x))]
+# 1 Dec: the page records at 60 Hz. The rules were set on 30 Hz, where 'one sample' is 1/30 s; they count time, not
+# samples: r = samples per 1/30 s (1 at 30 Hz, 2 at 60 Hz). The median spans +-1/30 s, the mean +-2/30 s, a 'single
+# sample' drop or rise is the change over 1/30 s and 'within two samples' is within 2/30 s, at any rate.
+def _per30(hz):
+    return max(1, int(round(hz / 30.0)))
 
 
-def _mean5(x):
-    return [statistics.fmean(x[max(0, i - 2):i + 3]) for i in range(len(x))]
+def _median3(x, r=1):            # +-r samples: 3 at 30 Hz, 5 at 60 Hz (spikes removed, steps kept)
+    return [sorted(x[max(0, i - r):i + r + 1])[len(x[max(0, i - r):i + r + 1]) // 2] for i in range(len(x))]
+
+
+def _mean5(x, r=1):              # +-2r samples
+    return [statistics.fmean(x[max(0, i - 2 * r):i + 2 * r + 1]) for i in range(len(x))]
 
 
 def _runs(flags, min_n):
@@ -356,7 +363,7 @@ def _where(rows, t):
 
 def _brake_event(t, dm, ds, lean, a, b, hz):
     """One braking event between samples a..b (smoothed deceleration over brake_on_g), or None."""
-    c = TB
+    c, r = TB, _per30(hz)
     while a > 0 and dm[a - 1] > c['zero_g']:
         a -= 1
     while b + 1 < len(dm) and dm[b + 1] > c['zero_g']:
@@ -378,12 +385,12 @@ def _brake_event(t, dm, ds, lean, a, b, hz):
     i10 = max(i for i in range(ip, b + 1) if dm[i] >= c['tail_from'] * peak)
     iz = next((i for i in range(i10, len(dm)) if dm[i] <= max(c['zero_g'], 0.02 * peak)), len(dm) - 1)
     i50 = max(i for i in range(ip, i10 + 1) if dm[i] >= 0.5 * peak)
-    drops = [(dm[i - 1] - dm[i]) / peak for i in range(i50 + 1, iz + 1)]
+    drops = [(dm[max(i50, i - r)] - dm[i]) / peak for i in range(i50 + 1, iz + 1)]   # the drop over 1/30 s
     ev['tail_s'] = round((t[iz] - t[i10]) / 1000.0, 3)
     ev['max_drop_share'] = round(max(drops), 3) if drops else 0.0
     step = None
     for i in range(i50 + 1, iz + 1):
-        if dm[i] <= c['pogo_to'] * peak and max(dm[max(ip, i - 2):i]) >= c['pogo_from'] * peak:
+        if dm[i] <= c['pogo_to'] * peak and max(dm[max(ip, i - 2 * r):i]) >= c['pogo_from'] * peak:
             step = i
             break
     ev['release_t'] = t[step] if step is not None else t[iz]
@@ -423,16 +430,20 @@ def _analyse_run(b, rows):
     skipped = len(b['s']) - len(keep)
     if len(keep) < hz:                                   # under a second of calibrated samples: nothing to judge
         return [], [], skipped, []
+    span = keep[-1][0] - keep[0][0]
+    if hz > 30 and len(keep) > 1 and span > 0:       # 0.4.2 raw capture: the label is nominal, the phone sets the rate
+        hz = (len(keep) - 1) * 1000.0 / span
     t = [t0 + s[0] for s in keep]
     lon = [float(s[1]) for s in keep]
     lean = [float(s[3]) for s in keep]
-    dm = _median3([max(0.0, -v) for v in lon])          # deceleration, spikes removed, steps kept
-    am = _median3([max(0.0, v) for v in lon])           # acceleration
-    ds = _mean5(dm)
-    ls = _mean5([abs(v) for v in lean])
+    r = _per30(hz)
+    dm = _median3([max(0.0, -v) for v in lon], r)       # deceleration, spikes removed, steps kept
+    am = _median3([max(0.0, v) for v in lon], r)        # acceleration
+    ds = _mean5(dm, r)
+    ls = _mean5([abs(v) for v in lean], r)
     c = TB
     events = []
-    for a, z in _runs([v >= c['brake_on_g'] for v in ds], 2):
+    for a, z in _runs([v >= c['brake_on_g'] for v in ds], 2 * r):
         if events and a <= events[-1]['i1']:
             continue
         ev = _brake_event(t, dm, ds, lean, a, z, hz)
@@ -468,8 +479,8 @@ def _analyse_run(b, rows):
         if dpk >= c['drive_min_peak_g']:
             ipk = max(after, key=lambda i: am[i])
             win = range(ia + 1, next((i for i in range(ia, ipk + 1) if am[i] >= 0.5 * dpk), ipk) + 1)
-            rises = [(am[i] - am[i - 1]) / dpk for i in win]
-            step = any(am[i] - min(am[max(ia, i - 2):i] or [am[i]]) >= c['drive_step'] * dpk for i in win)
+            rises = [(am[i] - am[max(ia, i - r)]) / dpk for i in win]                 # the rise over 1/30 s
+            step = any(am[i] - min(am[max(ia, i - 2 * r):i] or [am[i]]) >= c['drive_step'] * dpk for i in win)
             co['drive'] = {'peak_g': round(dpk, 3), 'max_rise_share': round(max(rises), 3) if rises else 0.0,
                            'step': step, 'lean_falling': ls[ipk] < ls[ia] - 3.0,
                            'smooth': not step and (not rises or max(rises) <= c['smooth_max_drop']

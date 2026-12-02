@@ -130,7 +130,8 @@ class Live(LiveBase):
         self.assertEqual((cfg['cues'].get('mute'), cfg['cues'].get('unmute')), ('cues/mute.m4a', 'cues/unmute.m4a'))
         # R8: floor_db (the adaptive VAD margin) rides in hello too; 0 = off, the speed rule
         self.assertEqual(cfg['vad'], {'base_db': -38.0, 'k': 0.15, 'cap_db': -25.0, 'hangover_ms': 2000,
-                                      'preroll_ms': 800, 'wake_preroll_ms': 1500, 'floor_db': 0.0})
+                                      'preroll_ms': 800, 'wake_preroll_ms': 1500, 'floor_db': 0.0,
+                                      'barge_ms': 0})     # iteration 1: off on this engine (hermes only: 1000 - 300)
         self.assertEqual(cfg['wake']['engine'], 'sherpa')
         self.assertEqual(cfg['cues']['wake'], ['cues/wake_a.m4a', 'cues/wake_b.m4a'])
         self.assertNotIn('key', str(cfg).lower().replace('keyterms', ''))

@@ -17,7 +17,7 @@
 // motion(t) on every DeviceMotion event. In every state but sleep the source's frame() (null when nothing moved) is
 // written as custom properties (--mx ... --ma) on els.motion (#orbm), whose CSS transform reads them.
 // The orb itself never starts a timer or an animation frame: the only JS work is the class change per state and, awake,
-// at most 20 style ticks per second: the level ring and the motion frame share one 50 ms grid.
+// at most 60 style ticks per second (1 Dec; was 20): the level ring and the motion frame share one 16 ms grid.
 'use strict';
 // simple: the P4 look (halo, drifting light, glass shell); plain: the flat orb as it was before P4
 const RIDE_ORB_DESIGNS = {simple: {cls: 'd-simple'}, plain: {cls: 'd-simple d-plain'}};   // later designs are added here + CSS
@@ -26,7 +26,7 @@ const RIDE_ORB_STATES = {        // display() -> what the orb does; level: input
   listening: {anim: 1, level: true}, thinking: {anim: 1, beat: true}, speaking: {anim: 1, level: true},
   offline: {anim: 1}, reconnecting: {anim: 1}, connecting: {anim: 1},
 };
-const RIDE_ORB_LEVEL_MS = 50;    // 20 Hz at most
+const RIDE_ORB_LEVEL_MS = 16;    // 1 Dec: 60 fps at most (was 50 ms; mic frames every 20 ms made it ~16 fps)
 
 function rideOrbDesign(cfg) {    // hello.cfg.orb_design -> a known design name, else 'simple'
   const n = String((cfg && cfg.orb_design) || '').trim().toLowerCase();
@@ -80,7 +80,7 @@ function RideOrb(els, opts) {
     if (els.level) els.level.style.transform = '';   // the CSS rule of the new state applies (Fix F: speaking starts fresh)
     paint();
   }
-  function flush(now) {          // one 50 ms grid for both writers: the ring's level and the motion frame
+  function flush(now) {          // one 16 ms grid for both writers: the ring's level and the motion frame
     if (now < nextAt) return;
     const st = RIDE_ORB_STATES[state], ring = st.level && els.level && pendingDb !== null;
     const mv = st.anim && msrc && els.motion ? msrc.frame(now) : null;       // null: nothing moved (deadband)

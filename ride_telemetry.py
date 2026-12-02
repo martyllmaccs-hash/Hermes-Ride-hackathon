@@ -56,10 +56,11 @@ def clean_record(r):
 # R4-2b: the whole ride at 30 Hz (static/telemetry.js RideHz30), in chunks of up to 30 s, stored next to the 1 Hz log,
 # one chunk per line, in ``<ride_id>.hz30.jsonl``: {t0 epoch ms, t, hz 30, motion_ms?, uncal?, s: [[t_ms_offset,
 # lon_g, lat_g, lean_deg, pitch_dps, yaw_dps], ...]} (values may be null before calibration). Anything else is dropped.
-HZ30 = 30
+HZ30 = 30                         # the name of the stream (kind 'hz30', <ride>.hz30.jsonl); its rate is in each chunk
+HZ30_RATES = (30, 60)             # 1 Dec: pages before 0.4.2 send 30 Hz slots, 0.4.2 every native event at nominal 60 Hz
 HZ30_MAX_SPAN_MS = 30500          # a chunk is under 30 s; half a second of slack for slot rounding
-HZ30_MAX_SAMPLES = 1000           # 30 s at 30 Hz = 900, plus slack
-HZ30_MAX_BYTES = 96 * 1024        # ~35 KB is a full chunk
+HZ30_MAX_SAMPLES = 3200           # 30 s of native events: 1800 at 60 Hz, room for a phone that delivers up to ~100 Hz
+HZ30_MAX_BYTES = 256 * 1024       # ~35 KB is a full 30 Hz chunk, ~70 KB at 60 Hz
 HZ30_PER_BATCH = 64
 _HZ30_LIMITS = (10.0, 10.0, 90.0, 2000.0, 2000.0)     # |G|, |G|, |deg|, |deg/s|, |deg/s|
 
@@ -69,7 +70,7 @@ def clean_hz30(c):
     if not isinstance(c, dict) or c.get('kind') != 'hz30':
         return None
     t0, t, hz, samples = c.get('t0'), c.get('t'), c.get('hz'), c.get('s')
-    if not (_num(t0) and _num(t) and hz == HZ30 and not isinstance(hz, bool) and isinstance(samples, list)
+    if not (_num(t0) and _num(t) and hz in HZ30_RATES and not isinstance(hz, bool) and isinstance(samples, list)
             and 1 <= len(samples) <= HZ30_MAX_SAMPLES):
         return None
     out, prev = [], -1
@@ -86,7 +87,7 @@ def clean_hz30(c):
             else:
                 return None
         out.append(row)
-    rec = {'t0': int(t0), 't': int(t), 'hz': HZ30}
+    rec = {'t0': int(t0), 't': int(t), 'hz': int(hz)}
     if _num(c.get('motion_ms')) and 0 < c['motion_ms'] < 1000:
         rec['motion_ms'] = round(float(c['motion_ms']), 1)
     if isinstance(c.get('uncal'), int) and not isinstance(c.get('uncal'), bool) and 0 <= c['uncal'] <= len(out):

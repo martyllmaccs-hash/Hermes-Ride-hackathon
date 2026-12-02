@@ -71,6 +71,7 @@ function RideClient(io) {
   let att = null, retryT = null, holdT = null;   // the current playback attempt {it, done}; the pending retry timer; the seg-0 hold
   let cueHeld = false;                     // Fix A: io.cue(true) was the last call
   let cuedThinking = new Set();
+  let cuedDone = new Set();               // iteration 1: turns whose closing done cue was queued (no second one)
   let down = null, downTimers = [], downClipPlayed = false, everOpen = false, recog = false, muted = false;
   const log = [];                          // what the queue played, in order (tests + debug)
 
@@ -198,7 +199,7 @@ function RideClient(io) {
     if (spkTurn !== null && endedTurns.has(spkTurn) && !hasSegs(spkTurn)) {
       const t = spkTurn, heard = !failedTurns.has(t);
       io.send({t: 'idle', turn: t, heard}); spkTurn = null;
-      if (heard) cue('done', t, true);     // answer finished: done right after the last segment
+      if (heard) { cuedDone.add(t); cue('done', t, true); }     // answer finished: done right after the last segment
       io.render();
     }
   }
@@ -221,11 +222,11 @@ function RideClient(io) {
     dropSegs(() => true);
     q = q.filter(i => i.kind === 'clip' || (i.kind === 'cue' && ['wake', 'mute', 'unmute', 'reset', 'reset_failed'].includes(i.name)));
     spkTurn = null; endedTurns.clear(); dropTurns.clear(); failedTurns.clear();
-    cuedThinking.clear();
+    cuedThinking.clear(); cuedDone.clear();
     serverState = 'listening';
     playNext();
   }
-  function stopTurn(turn) {                // barge-in or discard: silence that turn now, no done cue
+  function stopTurn(turn) {                // barge-in or discard: silence that turn now (a barge stop may add the done cue)
     toneStop();
     dropTurns.add(turn);
     dropSegs(i => i.turn === turn);
@@ -276,7 +277,14 @@ function RideClient(io) {
     if (epoch === null || m.epoch !== epoch) return;   // another connection's (or server's) frame
     if (m.t === 'state') onState(m);
     else if (m.t === 'end') { toneStop(); endedTurns.add(m.turn); maybeIdle(); }
-    else if (m.t === 'stop' || m.t === 'discard') stopTurn(m.turn);
+    else if (m.t === 'stop' || m.t === 'discard') {
+      // Iteration 1 (1 Dec): a barge-in stop carries cue 'done', the rider's 'your turn, talk now' signal. Queued
+      // first, so stopTurn's playNext starts it before anything else; skipped when the turn already finished on its
+      // own (its done cue is playing or queued: the stop crossed the page's idle)
+      if (m.t === 'stop' && m.cue === 'done' && io.barged) { try { io.barged(); } catch (e) {} }
+      if (m.t === 'stop' && m.cue === 'done' && !cuedDone.has(m.turn)) { cuedDone.add(m.turn); q.unshift({kind: 'cue', name: 'done', turn: null, url: io.cueUrl(cues.done || RIDE_DEFAULT_CUES.done)}); }
+      stopTurn(m.turn);
+    }
   }
   function onBinary(buf) {
     if (epoch === null) return;

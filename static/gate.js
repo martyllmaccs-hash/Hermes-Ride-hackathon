@@ -13,14 +13,19 @@
 //             level varies like speech always counts, partials or not (AUD-R3-03)
 //             WP3: speech means a run of voiced_ms (300 ms) of consecutive loud frames, not just 2 (40 ms): keyboard taps
 //             are runs of at most ~240 ms, so they open no probe and do not hold a window open. 0 = the old behaviour.
-//   speaking  Lana is talking: STT stays open for barge-in candidates
+//   speaking  the reply is playing: STT stays open for barge-in candidates. Iteration 1 (1 Dec): the gate counts the rider's
+//             VOICED time here (frames that refresh lastVoiced: a strict voiced_ms run, or R9's relaxed run with
+//             bursts), dips up to barge_gap_ms tolerated; at barge_ms of it, about 1 s of voice with the voiced_ms that
+//             qualifies it, it emits {e:'barge'} once. Edge spans are not used: the VAD's 2 s hangover makes a 40 ms
+//             cough look like 2 s of speech. After a barge, the end of the next hold (the done cue) closes the VAD run
+//             (vad 0), so the rider's repeat after the cue starts a fresh run.
 //
 // Fix A (item 7): hold(on) while one of our own cues or clips plays (the page's io.cue). While held and for cue_tail_ms
 // after: a frame that would stream goes as zeros of the same length (Scribe keeps its timing and hears silence), VAD
 // ignores it (no edge, no loud run, no activity: the window timer does not count the hold as talking), the pre-roll
 // ring does not keep it, and the page does not feed it to the wake spotter (held()). Replies are not held (barge-in).
 //
-// Events (emit(ev)): {e:'open'} {e:'audio', pcm:Int16Array} {e:'close'} {e:'vad', s:1|0, at:ms} {e:'state', s}
+// Events (emit(ev)): {e:'open'} {e:'audio', pcm:Int16Array} {e:'close'} {e:'vad', s:1|0, at:ms} {e:'state', s} {e:'barge', at:ms}
 'use strict';
 // preroll_ms: before a VAD start (transcript probe). wake_preroll_ms: before a sherpa hit, which fires ~0.1 s after
 // the phrase ends, so the whole "Hey Lana" reaches STT and can be stripped (live run 1: 800 ms gave "Anna, ...").
@@ -28,6 +33,7 @@ const RIDE_GATE_DEFAULTS = {base_db: -38, k: 0.15, cap_db: -25, hangover_ms: 200
                             window_s: 15,
                             start_frames: 2, probe_tail_ms: 1500, engine: 'sherpa',
                             vad_alone_ms: 8000, heard_ms: 1500, vary_ms: 1000, vary_db: 3,
+                            barge_ms: 700, barge_gap_ms: 300,
                             voiced_ms: 300, voiced_relax_db: 8, relax_max_ms: 20000, relax_hard_ms: 90000, relax_body_ms: 800, relax_gap_ms: 300, voiced_hold_ms: 1500, cue_tail_ms: 300, hold_max_ms: 6000,
                             floor_db: 0, floor_ms: 3000, floor_pct: 20, floor_min_frames: 25, floor_rise_dbs: 1.5};
 // R8 (A1): floor_db > 0 replaces the speed formula with max(base_db, noise floor + floor_db). The noise floor is the
@@ -59,6 +65,7 @@ function RideGate(opts, emit) {
   let held = false, tailLeft = 0, heldSince = 0;   // Fix A: hold() and the cue_tail_ms after it; R7-B: hold start
   let lastDb = -Infinity;                      // WP5: the level of the last frame, read by the orb (no second analysis)
   let relaxRun = 0, relaxBursts = 0, relaxFrom = 0, relaxTurn = 0, relaxGap = 0;                            // R9: consecutive frames over the relaxed bar (threshold - voiced_relax_db)
+  let bargeMs = 0, bargeGap = 0, bargeSent = false, bargeEnd = false;   // iteration 1: voiced time while she speaks
   let runStart = 0, lastHeard = -Infinity, lastVoiced = -Infinity;   // WP3: lastVoiced = last frame of a run >= voiced_ms    // R3-9: start of the current VAD run; last Scribe partial (heard())
   const lv = []; let lvSum = 0, lvSq = 0;      // AUD-R3-03: frame levels of the last vary_ms (clamped), running sums
   function level(db) {                         // -> the spread (standard deviation, dB) of the last vary_ms of levels
@@ -195,6 +202,17 @@ function RideGate(opts, emit) {
       return;
     }
     // awake / window / speaking: everything streams
+    if (state === 'speaking' && !bargeSent && o.barge_ms > 0) {
+      // review 4: only a frame that is itself over the relaxed bar counts (the gaps between bumps never add up), and
+      // the relaxed run counts without the window timer's relax_max/relax_hard caps (they keep wind from holding a
+      // window open; here a long reply must stay interruptible). Known limit (energy only): a rhythmic run of knocks
+      // with over barge_ms of loud frames looks like syllables and still barges.
+      const overRelax = db > threshold() - relax;
+      const voiceRun = voiced || (relaxRun >= voicedRun && (relaxBursts >= 2 || (relaxBursts >= 1 && relaxRun * FRAME >= o.relax_body_ms)));
+      if (overRelax && voiceRun) { bargeMs += FRAME; bargeGap = 0; }
+      else { bargeGap += FRAME; if (bargeGap > o.barge_gap_ms) bargeMs = 0; }
+      if (bargeMs >= o.barge_ms) { bargeSent = true; emit({e: 'barge', at: t}); }
+    }
     send(pcm);
     if (edge) emit({e: 'vad', s: edge > 0 ? 1 : 0, at: t});
     if (edge === 1 && state === 'window') setState('awake');
@@ -213,13 +231,23 @@ function RideGate(opts, emit) {
   }
   // R7-A: only the window timer passes why 'window' (the server may then transcribe the buffer); a sleep() called from
   // outside (MUTE, Stop) has no why, and its audio is always dropped
-  function sleep(why) { relaxRun = relaxBursts = 0; closeStt(); setState('sleep', why === 'window' ? 'window' : undefined); }
+  function sleep(why) { relaxRun = relaxBursts = 0; bargeEnd = false; closeStt(); setState('sleep', why === 'window' ? 'window' : undefined); }
   function hold(on) {
     if (on) { if (!held) heldSince = t; held = true; tailLeft = 0; relaxRun = relaxBursts = 0; }
-    else if (held) { held = false; tailLeft = o.cue_tail_ms; relaxFrom = t; }
+    else if (held) {
+      held = false; tailLeft = o.cue_tail_ms; relaxFrom = t;
+      if (bargeEnd) {                      // the cue after a barge ended: close the interrupting run (vad 0)
+        bargeEnd = false;
+        if (speech) { speech = false; loud = 0; quietMs = 0; if (state !== 'sleep') emit({e: 'vad', s: 0, at: t}); }
+      }
+    }
   }
   function dropPreroll() { ring.length = 0; }   // AUD-R3-02: Stop leaves no retained audio a late wake could forward
+  // the server accepted the barge (its stop with the done cue arrived): the end of that cue closes the run. A barge
+  // the server refused (a clarify answer, the reply already over, another engine) closes nothing (review 4)
+  function bargeAck() { if (bargeSent) bargeEnd = true; }
   function setSpeaking(on) {
+    if (on && state !== 'speaking') { bargeMs = bargeGap = 0; bargeSent = false; }
     if (on) { if (state === 'awake' || state === 'window') setState('speaking'); }   // D1: a probe stays a probe (wake word first)
     else if (state === 'speaking') { lastActivity = t; relaxFrom = relaxTurn = t; setState('window'); }
   }
@@ -232,7 +260,7 @@ function RideGate(opts, emit) {
   }
   function setEngine(name) { o.engine = name === 'transcript' ? 'transcript' : 'sherpa'; }
   function takeSentMs() { const s = sentMs; sentMs = 0; return s; }
-  return {feed, hold, held: () => held || tailLeft > 0, wake, probeResult, sleep, dropPreroll, setSpeaking, setBusy, heard, setSpeed, threshold, takeSentMs, configure, setEngine, levels,
+  return {feed, hold, bargeAck, held: () => held || tailLeft > 0, wake, probeResult, sleep, dropPreroll, setSpeaking, setBusy, heard, setSpeed, threshold, takeSentMs, configure, setEngine, levels,
           opts: () => Object.assign({}, o),
           state: () => state, speech: () => speech, isOpen: () => open, now: () => t, prerollFrames: () => ring.length,
           level: () => lastDb};

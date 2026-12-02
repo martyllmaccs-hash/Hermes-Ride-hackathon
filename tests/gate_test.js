@@ -410,4 +410,89 @@ const PATTERNS = [['single', [-34, -14]], ['typing', [-34, -14]], ['rapid', [-34
   eq('A cue_tail_ms default', s.g.opts().cue_tail_ms, 300);
 }
 
+// Iteration 1 (1 Dec): barge-in while she speaks counts VOICED time, never the VAD edge span. Real defaults (hangover
+// 2 s): a 40 ms cough keeps the VAD on for 2 s and must not barge; ~1 s of speech-like voice (syllables with short
+// dips) barges once; voice in bursts split by pauses over barge_gap_ms never adds up; after a barge, the end of the
+// done cue's hold closes the run (vad 0) so the repeat after the cue gets a fresh vad 1.
+{
+  const syl = i => (i % 10 < 8 ? tone(-12) : tone(-45));            // 160 ms syllable, 40 ms dip
+  function sp() {
+    const ev = [], g = RideGate({}, e => ev.push(e));
+    g.wake(); g.setSpeaking(true);
+    for (let i = 0; i < 50; i++) g.feed(silence());                 // she talks; the rider is quiet for 1 s
+    return {g, ev, barges: () => ev.filter(e => e.e === 'barge')};
+  }
+  {
+    const s = sp();
+    s.g.feed(tone(-10)); s.g.feed(tone(-10));                       // a 40 ms cough
+    for (let i = 0; i < 150; i++) s.g.feed(silence());              // 3 s: the VAD stays on 2 s, then off
+    eq('barge: a 40 ms cough while she speaks never barges (VAD on for 2 s)',
+       [s.barges().length, s.ev.filter(e => e.e === 'vad').map(e => e.s)], [0, [1, 0]]);
+  }
+  {
+    const s = sp();
+    const t0 = s.g.now();
+    let at = null;
+    for (let i = 0; i < 75 && at === null; i++) { s.g.feed(syl(i)); if (s.barges().length) at = s.g.now() - t0; }
+    eq('barge: about 1 s of real voice barges once', [s.barges().length, at !== null && at >= 900 && at <= 1200], [1, true]);
+    for (let i = 0; i < 100; i++) s.g.feed(syl(i));
+    eq('barge: once per reply', s.barges().length, 1);
+  }
+  {
+    const s = sp();
+    for (let r = 0; r < 4; r++) {                                   // 0.6 s of voice, 0.5 s pause, four times
+      for (let i = 0; i < 30; i++) s.g.feed(syl(i));
+      for (let i = 0; i < 25; i++) s.g.feed(silence());
+    }
+    eq('barge: bursts under a second split by pauses over barge_gap_ms never add up', s.barges().length, 0);
+  }
+  {
+    const s = sp();
+    for (let i = 0; i < 70; i++) s.g.feed(syl(i));                  // barge
+    eq('barge fired', s.barges().length, 1);
+    s.g.bargeAck();                                                 // the server's stop with the done cue arrived
+    s.g.setSpeaking(false);                                         // the stop: she is quiet, window
+    s.g.hold(true);                                                 // the done cue plays (he may still be talking)
+    for (let i = 0; i < 40; i++) s.g.feed(syl(i));
+    const before = s.ev.filter(e => e.e === 'vad').length;
+    s.g.hold(false);                                                // the cue ended
+    const closed = s.ev.slice(-1)[0];
+    for (let i = 0; i < 25; i++) s.g.feed(silence());               // 0.3 s tail + 0.2 s, then the repeat
+    for (let i = 0; i < 40; i++) s.g.feed(syl(i));
+    const vads = s.ev.filter(e => e.e === 'vad').slice(before - 0);
+    eq('barge: the end of the cue closes the interrupting run, the repeat opens a fresh one',
+       [closed.e, closed.s, vads.map(e => e.s)], ['vad', 0, [0, 1]]);
+    eq('barge: the repeat is in the window (no wake word needed)', s.g.state(), 'awake');
+  }
+  {   // review 4: a barge the server refused (no ack): the next cue's end closes nothing, his run goes on
+    const s = sp();
+    for (let i = 0; i < 70; i++) s.g.feed(syl(i));
+    s.g.setSpeaking(false);
+    s.g.hold(true); for (let i = 0; i < 20; i++) s.g.feed(syl(i));
+    const n = s.ev.filter(e => e.e === 'vad').length;
+    s.g.hold(false);
+    eq('barge: no ack, no forced vad 0 at the cue end', s.ev.filter(e => e.e === 'vad').length, n);
+  }
+  {   // review 4: bumps with gaps (five 100 ms knocks 200 ms apart, 0.5 s of loudness) never add up: gap frames do
+      // not count. Known limit (energy VAD): a rhythmic run of knocks with over ~0.7 s of loudness looks like syllables.
+    const s = sp();
+    for (let r = 0; r < 5; r++) { for (let i = 0; i < 5; i++) s.g.feed(tone(-12)); for (let i = 0; i < 10; i++) s.g.feed(silence()); }
+    eq('barge: knocks with gaps never barge', s.barges().length, 0);
+  }
+  {   // review 4: 95 s into a long reply his (bursty, relaxed-bar) voice still barges: no relax_max/relax_hard caps here
+    const ev = [], g = RideGate({base_db: -18, cap_db: -18}, e => ev.push(e));
+    g.wake(); g.setSpeaking(true);
+    for (let i = 0; i < 95 * 50; i++) g.feed(silence());
+    const burst = i => (i % 8 < 6 ? tone(-14) : tone(-24));         // 120 ms bursts over -18, dips at -24
+    for (let i = 0; i < 100; i++) g.feed(burst(i));
+    eq('barge: late in a long reply bursty voice still barges', ev.filter(e => e.e === 'barge').length, 1);
+  }
+  {
+    const s = sp();
+    s.g.setSpeaking(false);                                         // not speaking: talking is a turn, not a barge
+    for (let i = 0; i < 100; i++) s.g.feed(syl(i));
+    eq('barge: only while she speaks', s.barges().length, 0);
+  }
+}
+
 console.log(JSON.stringify({checks, failures}));

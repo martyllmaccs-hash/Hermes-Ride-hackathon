@@ -92,12 +92,12 @@ async function up(P) {
     await tick(150);
     eq('6 restart refused: the Tap overlay shows', [P.gums(), P.els.rv.hidden, /Tap/.test(require('fs').readFileSync(require('path').join(__dirname, '..', 'static', 'index.html'), 'utf8').match(/<div id="rv"[\s\S]*?<\/div>\s*<\/div>/)[0])], [2, false, true]);
     P.nav.refuse = false;
-    let resumed = 0, played = 0;
-    P.run('ac').state = 'interrupted';
-    P.run('ac').resume = () => { resumed++; return Promise.resolve(); };
+    let played = 0;
+    // 1 Dec: a 'running' context that gave no frame is dropped with the failed restart; the tap makes the fresh one
+    eq('6 the dead context went with the failed restart', P.run('ac'), null);
     P.audio.paused = true; P.audio.play = () => { played++; return Promise.resolve(); };
     const done = P.els.rvb.onclick();
-    eq('6 the tap: resume and audio unlock inside the gesture (before any await)', [resumed >= 1, played], [true, 1]);
+    eq('6 the tap: a fresh context and the audio unlock inside the gesture (before any await)', [P.run('!!pendingAc'), played], [true, 1]);
     await done;
     eq('6 then a fresh capture', P.gums(), 3);
     P.frames(2);
@@ -127,6 +127,7 @@ async function up(P) {
   function rig3(mw) {
     const tracks = [], acs = [], audios = {plays: 0, pauses: 0};
     let gums = 0, resumeMode = 'ok', resumeCalls = 0; const pend = [];
+    const G = {strict: false, in: false};
     const navigator = {userAgent: 'node-page-test', geolocation: {watchPosition() {}},
       mediaDevices: {getUserMedia: async () => {
         gums++;
@@ -138,11 +139,13 @@ async function up(P) {
         tracks.push(t); return {getAudioTracks: () => [t], getTracks: () => [t]};
       }}};
     class AC {
-      constructor() { this.audioWorklet = {addModule: async () => {}}; this.state = 'running'; this.closed = 0; acs.push(this); }
+      // G (test 20): the iOS gesture rule. With G.strict, a context made or resumed outside a tap (G.in) stays suspended.
+      constructor() { this.audioWorklet = {addModule: async () => {}}; this.state = G.strict && !G.in ? 'suspended' : 'running'; this.closed = 0; acs.push(this); }
       createMediaStreamSource() { return {connect() {}, disconnect() {}}; }
       close() { this.state = 'closed'; this.closed++; return Promise.resolve(); }
       resume() {
         resumeCalls++;
+        if (G.strict && !G.in && this.state === 'suspended') return Promise.resolve();
         if (resumeMode === 'hang') return new Promise(() => {});
         if (resumeMode === 'reject') return Promise.reject(Object.assign(new Error('interrupted'), {name: 'InvalidStateError'}));
         if (resumeMode === 'stay') return Promise.resolve();                 // resolves, state stays suspended
@@ -154,7 +157,7 @@ async function up(P) {
     const P = loadPage({navigator, AudioContext: AC, RIDE_SETUP_WAIT: {hello: 50, revive: 30, resume: 60, revive_tap: 40}, RIDE_MIC_WAIT: Object.assign({}, MW, mw || {})});
     P.audio.play = () => { audios.plays++; return Promise.resolve(); };
     P.audio.pause = () => { audios.pauses++; };
-    Object.assign(P, {tracks, acs, audios, gums: () => gums, nav: navigator, resumeCalls: () => resumeCalls,
+    Object.assign(P, {G, tracks, acs, audios, gums: () => gums, nav: navigator, resumeCalls: () => resumeCalls,
       mode: m => { resumeMode = m; },
       release: () => { const a = acs[acs.length - 1]; if (a && a.state !== 'closed') a.state = 'running'; pend.splice(0).forEach(f => f()); }});
     P.frames = n => { for (let i = 0; i < n; i++) if (P.workletPort && typeof P.workletPort.onmessage === 'function') P.workletPort.onmessage({data: {pcm: new Int16Array(320).buffer, db: -70}}); };
@@ -305,6 +308,73 @@ async function up(P) {
     eq('14 a revive was attempted before the clip', P.ev().length >= 1, true);
     eq('14 said at most once', P.nomic().length, 1);
     eq('14 nothing about the mic before the first attempt had finished', page.sent.filter(m => m.t === 'mic').length >= 1, true);
+  }
+  {   // 20. iOS after an app switch: the context still SAYS 'running' but renders nothing (ride logs, 1 Dec: 0 of 14
+      // taps recovered while ac was 'running'; every one ended in a kill and a fresh start). With the gesture rule on,
+      // a context made outside a tap stays suspended, so only the tap can bring it back: the tap replaces the context
+      // inside the gesture, and the mic comes back with no reload.
+    const P = rig3(); await up3(P);
+    P.G.strict = true;
+    const zombie = P.acs[0];
+    P.vis('hidden'); zombie.dead = true; P.tracks[0].readyState = 'ended';
+    const h = setInterval(() => { if (P.run('!!ac && ac.state === "running" && !ac.dead')) P.frames(1); }, 5);
+    try {
+      P.vis('visible');
+      await tick(500);
+      eq('20 a dead "running" context: no frames without a tap, the Tap overlay is up', P.els.rv.hidden, false);
+      const n0 = P.acs.length;
+      P.G.in = true; P.tap(); P.G.in = false;
+      const made = P.acs.slice(n0);
+      eq('20 the tap makes a fresh context inside the gesture, and it runs', [made.length >= 1, made.length && made[made.length - 1].state], [true, 'running']);
+      await tick(400);
+      eq('20 after the tap: frames flow, the Tap overlay is gone, the dead context is closed',
+         [P.els.rv.hidden, zombie.state, P.run('ac') !== zombie, P.run('!!ac && ac.state')], [true, 'closed', true, 'running']);
+      eq('20 one live mic track after the tap', P.tracks.filter(t => t.readyState === 'live').length, 1);
+    } finally { clearInterval(h); }
+  }
+  {   // 20b. review (1 Dec): one tap on the overlay is a pointerdown AND a click (and a double tap two pointerdowns).
+      // With a slow addModule the second gesture landed while startMic held the first tap context: a second context
+      // was made, never closed, and its stale pendingAc made the next healthy return tear the working mic down.
+    const P = rig3(); await up3(P);
+    P.G.strict = true;
+    const zombie = P.acs[0];
+    P.vis('hidden'); zombie.dead = true; P.tracks[0].readyState = 'ended';
+    const h = setInterval(() => { if (P.run('!!ac && ac.state === "running" && !ac.dead')) P.frames(1); }, 5);
+    try {
+      P.vis('visible');
+      await tick(500);
+      eq('20b the Tap overlay is up', P.els.rv.hidden, false);
+      const slow = () => new Promise(r => setTimeout(r, 15));
+      const n0 = P.acs.length;
+      P.G.in = true; P.tap(); P.G.in = false;
+      P.acs.slice(n0).forEach(a => { a.audioWorklet.addModule = slow; });
+      await tick(10);
+      P.G.in = true; P.els.rvb.onclick(); P.G.in = false;   // the click of the same tap, while startMic is building
+      await tick(5);
+      P.G.in = true; P.tap(); P.G.in = false;               // and a double tap
+      await tick(400);
+      const made = P.acs.slice(n0), live = made.filter(a => a.state !== 'closed');
+      eq('20b one tap, one context: no orphan left running, no pendingAc left over',
+         [made.length, live.length, P.run('pendingAc'), P.els.rv.hidden], [1, 1, null, true]);
+      const g0 = P.gums(), cur = P.run('ac');
+      P.vis('hidden'); P.vis('visible');                   // a healthy return: frames flow on the current context
+      await tick(300);
+      eq('20b the next healthy return keeps the working mic (no new capture, same context)',
+         [P.gums() - g0, P.run('ac') === cur, cur.state], [0, true, 'running']);
+    } finally { clearInterval(h); }
+  }
+  {   // 21. the same dead context when iOS lets a fresh one run without a tap (the logs: 20 of 20 suspended contexts
+      // were replaced and came back untouched): the page replaces the dead one by itself, no Tap overlay, no tap
+    const P = rig3(); await up3(P);
+    const zombie = P.acs[0];
+    P.vis('hidden'); zombie.dead = true; P.tracks[0].readyState = 'ended';
+    const h = setInterval(() => { if (P.run('!!ac && ac.state === "running" && !ac.dead')) P.frames(1); }, 5);
+    try {
+      P.vis('visible');
+      await tick(500);
+      eq('21 a dead "running" context is replaced without a tap: frames flow, no Tap overlay',
+         [P.els.rv.hidden, zombie.state, P.run('ac') !== zombie], [true, 'closed', true]);
+    } finally { clearInterval(h); }
   }
   {   // 15. after stopCapture: no revive from a state change, a mute event, a tap or the watchdog
     const P = rig3(); await up3(P);

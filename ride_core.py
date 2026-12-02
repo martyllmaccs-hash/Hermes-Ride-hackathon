@@ -37,7 +37,7 @@ frames belong to the epoch of the socket they arrive on.
                    {"t":"state","s":"listening|thinking|extended|ready|working|quota", ...}
                    {"t":"token","kind":"realtime_scribe","token":..,"url":..,"params":{..}}   never logged
                    binary: 1 byte type (1 mp3, 2 wav, 3 mp4, 4 ogg) + uint32 turn + uint16 seq + audio file
-                   {"t":"end","turn":N,"segs":n} / {"t":"stop","turn":N} / {"t":"hold"|"discard","turn":N}
+                   {"t":"end","turn":N,"segs":n} / {"t":"stop","turn":N,"cue"?:"done"} / {"t":"hold"|"discard","turn":N}
                    {"t":"final"|"dropped"|"reply"|"stt_backoff",...}
                    {"t":"reset_done"} / {"t":"reset_failed","step":..}   WP6: the page reloads / says it failed
 """
@@ -85,6 +85,7 @@ COOKIE = 'rk'
 FALLBACK_REPLY = "Sorry, I couldn't get an answer just now."
 PROTOCOL = 2
 WHISTLE_CAP_S = 28              # a phrase is cut here (helper calls take at most 30 s of audio)
+BARGE_DROP_MAX_S = 6.0          # iteration 1: the interrupting phrase is dropped for at most this long
 # Engines that hear one finished phrase on the server route (the page is forced to stt_route server): Whistle on this
 # host (round 3) and Hermes's own STT provider, the phrase handed to the gateway as a VOICE clip (round 4, package 1)
 PHRASE_ENGINES = ('whistle', 'hermes')
@@ -323,6 +324,8 @@ class RideCore:
         self.worker = None
         self.turn_no = 0
         self.audio_turn = None     # Turn whose audio is on the phone (agent speaking)
+        self.barge_drop = False    # iteration 1: after a barge his audio is dropped until the VAD goes off (answer 1B)
+        self.barge_drop_at = 0.0   # when it began (BARGE_DROP_MAX_S)
         self.active = None         # Turn the agent is working on
         self.interrupted = False   # previous reply was cut by barge-in
         self.passthrough = False   # a clarify question is open: the next utterance answers it directly
@@ -382,7 +385,12 @@ class RideCore:
             'stt_engine': self.conn_stt, 'window_s': c['window_s'],
             'vad': {'base_db': c['vad_base_db'], 'k': c['vad_k_db'], 'cap_db': c['vad_cap_db'], 'floor_db': c['vad_floor_db'],
                     'hangover_ms': c['vad_hangover_ms'], 'preroll_ms': c['vad_preroll_ms'],
-                    'wake_preroll_ms': c['wake_preroll_ms']},
+                    'wake_preroll_ms': c['wake_preroll_ms'],
+                    # iteration 1: the page barges after this much counted voice; with the 300 ms voiced run that
+                    # qualifies it, about hermes_barge_s of real voice in all
+                    # (0 = off: only the hermes engine acts on the page's barge; Scribe barges by words)
+                    'barge_ms': (max(200, int(round(float(c['hermes_barge_s']) * 1000)) - 300)
+                                 if self.conn_stt == 'hermes' else 0)},
             'wake': {'engine': c['wake_engine'], 'threshold': c['wake_threshold'], 'score': c['wake_score'],
                      'refractory_ms': c['wake_refractory_ms'], 'load_timeout_ms': c['wake_load_timeout_ms'],
                      'model_url': c['wake_model_url'], 'word': self.wake['word'], 'name': self.wake['name'],
@@ -401,6 +409,7 @@ class RideCore:
         self.conn_stt = self.stt_engine          # a new page starts on the configured engine (hello.cfg says which)
         self.conn_no += 1
         cid = self.conn_no
+        self._barge_clear()                      # iteration 1: an old page's barge never drops a new page's speech
         try:   # hello goes out before `ws` is reachable by anything else, so it is always the first frame
             await ws.send_str(json.dumps({'t': 'hello', 'v': PROTOCOL, 'epoch': self.epoch(cid),
                                           'cfg': self.client_cfg()}))
@@ -470,6 +479,7 @@ class RideCore:
             self.ride_summary('page_closed', self.conn)
             self.ws, self.conn = None, None
             self.audio_turn = None
+            self._barge_clear()
             self.drop_stale_queue()
             task = asyncio.ensure_future(self.stt_close())
             self.bg.add(task)
@@ -622,6 +632,8 @@ class RideCore:
             self.stt_backoff.ok()
         elif t == 'vad':
             await self.on_vad(d.get('s') == 1, cid)
+        elif t == 'barge':
+            await self.on_barge(cid)
         elif t == 'telemetry':
             ride = str(d.get('ride') or '')
             batch = d.get('batch')
@@ -940,6 +952,10 @@ class RideCore:
     def _whistle_audio(self, pcm, cid):
         """Gated PCM of the current epoch: buffered for one phrase (28 s at most on Whistle, hermes_phrase_cap_s on the Hermes engine), sent to the helper after the VAD
         has been off for whistle_end_s. Silence before the first word is kept to half a second of onset."""
+        if self.barge_drop:                          # the rest of the interrupting phrase (answer 1B): not buffered
+            if self.vad == 1 and time.monotonic() - self.barge_drop_at < BARGE_DROP_MAX_S:
+                return
+            self._barge_clear()
         wh = self._whistle_open(cid)
         if wh is None:
             return
@@ -1039,6 +1055,12 @@ class RideCore:
                                   'cut': why, **levels, 'at': rl.now()})
                 if hermes:
                     self._retain(wh['pcm'], f'hermes-dropped-{why}')
+            return
+        if wh.get('barge'):                          # iteration 1, answer 1B: the interrupt itself is not a turn
+            self.turns.write({'event': 'dropped', 'reason': 'barge_only', 'audio_s': round(len(wh['pcm']) / 32000, 2),
+                              'cut': why, **levels, 'at': rl.now()})
+            if hermes and wh['pcm']:
+                self._retain(wh['pcm'], 'hermes-dropped-barge')
             return
         if not kept and (not wh['pcm'] or not (wh['speech'] or wh['first'])):
             return                                   # no speech of its own and not the first buffer: silence
@@ -1204,6 +1226,8 @@ class RideCore:
         elif not s and self.vad:
             self.vad_off_at = now
         self.vad = 1 if s else 0
+        if self.conn_stt == 'hermes':
+            self._barge_arm(s)
         if self.conn_stt in PHRASE_ENGINES:
             wh = self.wh
             if wh is not None and wh['epoch'] == self.gate_epoch and wh['conn'] == self.conn:
@@ -1227,6 +1251,7 @@ class RideCore:
             self.gate_epoch += 1
             self.stt_pending = []
             self.vad, self.vad_on_at, self.vad_off_at = 0, None, None      # the phone's next speech starts a new run
+            self._barge_clear()                                             # iteration 1: no drop outlives a sleep
             if self.wh is not None:
                 wh, keep_s = self.wh, float(self.cfg.get('sleep_keep_s') or 0)
                 # only the page's window timer (why 'window'): MUTE and Stop promise nothing leaves the phone
@@ -1264,13 +1289,47 @@ class RideCore:
         if turn and rl.should_barge_in(text, True, self.cfg['barge_in_min_words'], started):
             await self._barge(turn, partial=text)
 
-    async def _barge(self, turn, **rec):
-        """The rider talked over the reply: stop it on the phone and tell the next turn it was cut."""
+    # Iteration 1 (the rider, 1 Dec): on the hermes engine a barge-in was only judged on the finished clip, so she talked
+    # over his whole phrase. Now the PAGE counts his voiced time while her reply plays (static/gate.js: about 1 s of
+    # real voice, not the VAD edge span, which its 2 s hangover stretches) and sends {t:'barge'}; she stops at once and
+    # the phone plays the done cue. Answer 1B: what he said while she talked is only the interrupt (dropped, logged as
+    # dropped/barge_only); he says it again after the cue. The page ends the interrupting VAD run when the cue ends, so
+    # barge_drop clears on that vad 0; BARGE_DROP_MAX_S, a sleep, a reset and a new page clear it too. No barge while
+    # a clarify question waits for its answer (passthrough): his speech is the answer.
+    def _barge_armable(self):
+        turn = self.audio_turn
+        return turn if turn is not None and turn.play_start is not None and not turn.cancelled else None
+
+    def _barge_clear(self):
+        self.barge_drop = False
+        self.barge_drop_at = 0.0
+
+    def _barge_arm(self, on):
+        if not on:
+            self._barge_clear()
+
+    async def on_barge(self, cid=None):
+        if (cid is not None and cid != self.conn) or self.conn_stt != 'hermes' or self.passthrough:
+            return
+        turn = self._barge_armable()
+        if turn is None:
+            return
+        speech_s = round(time.monotonic() - self.vad_on_at, 2) if self.vad == 1 and self.vad_on_at else None
+        wh = self.wh
+        if wh is not None:
+            wh['barge'] = True
+            self._whistle_cut(wh, 'barge')           # dropped (barge_only); his repeat starts a fresh phrase
+        self.barge_drop, self.barge_drop_at = True, time.monotonic()
+        await self._barge(turn, cue='done', engine='hermes', early=True, speech_s=speech_s)
+
+    async def _barge(self, turn, cue=None, **rec):
+        """The rider talked over the reply: stop it on the phone and tell the next turn it was cut. ``cue`` 'done'
+        (iteration 1): the phone plays the done cue after the stop, his 'your turn, talk now' signal."""
         self.audio_turn = None
         turn.cancelled = True
         turn.barged = True
         self.interrupted = True
-        await self.send({'t': 'stop', 'turn': turn.id}, turn.conn)
+        await self.send({'t': 'stop', 'turn': turn.id, **({'cue': cue} if cue else {})}, turn.conn)
         turn.finished.set()
         self.turns.write({'event': 'barge_in', 'turn': turn.id, 'at': rl.now(), **rec})
         log.info('barge-in on turn %s', turn.id)
@@ -1368,10 +1427,10 @@ class RideCore:
         if job.get('kept'):                       # R7-A: logged only once it really goes to STT
             self.turns.write({'event': 'sleep_kept', 'engine': 'hermes', 'audio_s': audio_s,
                               **rl.pcm_levels(job['pcm']), 'at': t_final})
-        turn = self.audio_turn
-        if (turn is not None and turn.play_start is not None and job['start_at'] >= turn.play_start - 0.2
-                and job['speech_s'] >= float(self.cfg['hermes_barge_s'])):
-            await self._barge(turn, engine='hermes', speech_s=job['speech_s'])
+        # Iteration 1 (1 Dec): the barge-in is the page's call ({t:'barge'}, ~1 s of real voice counted frame by frame
+        # in gate.js). The old rule here judged a finished clip by its VAD edge span (>= hermes_barge_s), which the
+        # page's 2 s hangover stretches: wind gusts or a cough could stop her. It is gone; hermes_barge_s stays only
+        # as the logged reference.
         wav = rl.pcm_to_wav(job['pcm'])
         if self.passthrough and self.active is not None:   # the open clarify question takes this clip as its answer
             self.passthrough = False

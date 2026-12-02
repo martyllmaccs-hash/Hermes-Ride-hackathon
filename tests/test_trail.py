@@ -213,6 +213,48 @@ class Phases(unittest.TestCase):
         self.assertIsNone(rc.trail_braking([c], [])['newest_age_s'])
 
 
+def at_60hz(chunks):
+    """The same ride as the page records it since 1 Dec: 60 Hz (a sample between each pair, linearly in between)."""
+    out = []
+    for c in chunks:
+        s, xs = [], c['s']
+        for k, x in enumerate(xs):
+            s.append(list(x))
+            if k + 1 < len(xs):
+                y = xs[k + 1]
+                s.append([(x[0] + y[0]) / 2.0] + [(p + q) / 2.0 if isinstance(p, (int, float)) and isinstance(q, (int, float))
+                                                 else None for p, q in zip(x[1:], y[1:])])
+        out.append(dict(c, hz=60, s=s))
+    return out
+
+
+def verdicts(tb):
+    keys = ('braking_events', 'corners', 'pogo_count', 'abrupt_release_count', 'coast_gaps', 'setup_present_pct',
+            'trail_present_pct', 'smooth_tail_pct', 'smooth_drive_pct', 'eased_into_lean_pct', 'notes')
+    return {k: tb.get(k) for k in keys}
+
+
+class SixtyHz(unittest.TestCase):
+    """1 Dec: the page records at 60 Hz and the analysis runs at the rate it gets. The thresholds count time (1/30 s
+    steps), so the same riding gets the same verdicts at 60 Hz as at 30 Hz."""
+    def test_every_fixture_gets_the_same_verdicts_at_60hz(self):
+        for kind in tb.KINDS if hasattr(tb, 'KINDS') else ('good', 'grab', 'pogo'):
+            with self.subTest(kind=kind):
+                c30 = load(kind)
+                a, b = rc.trail_braking(c30, []), rc.trail_braking(at_60hz(c30), [])
+                self.assertIsNotNone(a)
+                self.assertEqual(verdicts(b), verdicts(a))
+
+    def test_a_60hz_label_is_nominal_the_measured_rate_counts(self):
+        # review: raw capture delivers what the phone gives (Low Power: ~30 Hz). A '60' chunk at a real 30 Hz is judged
+        # like the 30 Hz ride it is, not with windows half as long
+        c30 = load('pogo')
+        self.assertEqual(verdicts(rc.trail_braking([dict(c, hz=60) for c in c30], [])), verdicts(rc.trail_braking(c30, [])))
+
+    def test_samples_per_thirtieth(self):
+        self.assertEqual([rc._per30(h) for h in (30, 60, 100, 1)], [1, 2, 3, 1])
+
+
 class RideCharacter(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -307,10 +349,19 @@ class Server(unittest.IsolatedAsyncioTestCase):
         await self.phone.wait(lambda m: m.get('t') == 'telemetry_ack' and m is not ack, start=1)
         self.assertEqual(len(read_jsonl(os.path.join(self.tmp, 'rides', 'ride-x1.hz30.jsonl'))), 1)
 
+    async def test_a_60hz_chunk_is_stored_with_its_rate(self):
+        (c60,) = at_60hz(load('good'))
+        c60 = dict(c60, ride='ride-x3', s=[[int(x[0])] + x[1:] for x in c60['s']])
+        await self.phone.send({'t': 'telemetry', 'ride': 'ride-x3', 'batch': [c60]})
+        await self.phone.wait({'t': 'telemetry_ack'})
+        (b,) = read_jsonl(os.path.join(self.tmp, 'rides', 'ride-x3.hz30.jsonl'))
+        self.assertEqual((b['hz'], len(b['s'])), (60, len(c60['s'])))
+        self.assertEqual(self.log('dropped'), [])
+
     async def test_malformed_and_oversize_chunks_are_dropped_and_logged(self):
         (good,) = load('good')
         bad = [dict(good, hz=31), dict(good, s=[[0, 'x', 0, 0, 0, 0]]), dict(good, s=[[0, 0, 0]] * 3),
-               dict(good, s=[[i * 33, 0, 0, 0, 0, 0] for i in range(1001)]),          # more than 30 s of samples
+               dict(good, s=[[i * 9, 0, 0, 0, 0, 0] for i in range(3201)]),           # more samples than 30 s can hold
                dict(good, s=[[0, 0, 0, 0, 0, 0], [31000, 0, 0, 0, 0, 0]]),           # spans more than a chunk
                dict(good, s=[[0, 99.0, 0, 0, 0, 0]]), dict(good, t0='soon'),
                dict(good, s=[[5, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0]]), dict(good, kind='burst')]

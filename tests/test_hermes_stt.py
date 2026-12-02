@@ -322,17 +322,95 @@ class BargeIn(HermesBase):
         await self.gate('speaking')
         await asyncio.sleep(0.2)
 
-    async def test_a_phrase_of_a_second_or_more_while_the_reply_plays_stops_it(self):
+    async def barge(self):
+        await self.phone.send({'t': 'barge', 'at': 0})
+
+    async def talk(self, n):
+        for _ in range(n):
+            await self.frames(1)
+            await asyncio.sleep(0.02)
+
+    async def test_the_pages_barge_stops_her_at_once_with_the_done_cue(self):
+        # Iteration 1 (the rider, 1 Dec, answer 2B): the page counts ~1 s of real voice while she talks (gate.js) and
+        # sends {t:'barge'}; she stops AT ONCE, mid-phrase, and the stop carries the done cue ('your turn')
         await self.start_reply()
         await self.vad(1)
-        await asyncio.sleep(1.1)                             # 1.1 s of speech (about three words)
-        await self.frames(11)
-        await self.vad(0)
+        await self.talk(10)
+        await self.barge()
         stop = await self.phone.wait({'t': 'stop'})
-        self.assertEqual(stop['turn'], 1)
+        self.assertEqual((stop['turn'], stop.get('cue')), (1, 'done'))
         (b,) = self.log('barge_in')
-        self.assertEqual(b['engine'], 'hermes')
-        self.assertGreaterEqual(b['speech_s'], 1.0)
+        self.assertEqual((b['engine'], b.get('early')), ('hermes', True))
+
+    async def test_the_interrupt_is_dropped_and_the_repeat_after_the_cue_is_the_turn(self):
+        # answer 1B: what he said while she talked is dropped (also the rest of it after the stop); the page closes
+        # that VAD run when the cue ends (vad 0, gate.js), and his repeat is a normal turn
+        await self.start_reply()
+        await self.vad(1)
+        await self.talk(10)
+        await self.barge()
+        await self.phone.wait({'t': 'stop'})
+        await self.talk(10)                                  # still talking after the stop: dropped too
+        await self.vad(0)                                    # the cue ended: the page closes the run
+        await self.until(lambda: [r for r in self.log('dropped') if r.get('reason') == 'barge_only'])
+        await asyncio.sleep(0.5)
+        self.assertEqual(len(self.agent.turns), 1)          # no turn from the interrupt
+        await self.gate('window')
+        await self.gate('awake')
+        await self.phrase(10)
+        await self.until(lambda: len(self.agent.turns) == 2)
+        self.assertEqual(len(self.agent.turns[1][2]['audio']), 1)
+
+    async def test_a_barge_that_never_gets_a_vad_off_stops_dropping_after_a_while(self):
+        self.core.cfg  # (BARGE_DROP_MAX_S is the cap; patched short here)
+        import ride_core
+        old = ride_core.BARGE_DROP_MAX_S
+        ride_core.BARGE_DROP_MAX_S = 0.3
+        try:
+            await self.start_reply()
+            await self.vad(1)
+            await self.talk(5)
+            await self.barge()
+            await self.phone.wait({'t': 'stop'})
+            await asyncio.sleep(0.4)
+            await self.gate('window')
+            await self.gate('awake')
+            await self.talk(10)                              # VAD never went off: past the cap this is his speech again
+            await self.vad(0)
+            await self.until(lambda: len(self.agent.turns) == 2)
+        finally:
+            ride_core.BARGE_DROP_MAX_S = old
+
+    async def test_a_sleep_or_a_new_page_ends_the_drop(self):
+        await self.start_reply()
+        await self.vad(1)
+        await self.talk(5)
+        await self.barge()
+        await self.phone.wait({'t': 'stop'})
+        self.assertTrue(self.core.barge_drop)
+        await self.gate('sleep')
+        await self.until(lambda: not self.core.barge_drop)
+
+    async def test_no_barge_when_nothing_plays_or_on_a_clarify_answer(self):
+        await self.barge()                                   # nothing playing
+        await asyncio.sleep(0.2)
+        self.assertEqual(self.phone.of('stop'), [])
+        await self.start_reply()
+        self.core.passthrough = True                         # a clarify question waits for his answer
+        await self.barge()
+        await asyncio.sleep(0.2)
+        self.assertEqual(self.phone.of('stop'), [])
+        self.core.passthrough = False
+
+    async def test_vad_edges_alone_never_stop_her(self):
+        # review 3: a 40 ms cough holds the page's VAD on for 2 s; the server must not judge a barge from VAD edges
+        await self.start_reply()
+        await self.vad(1)
+        await self.talk(3)
+        await asyncio.sleep(1.5)                             # VAD on, no barge from the page
+        await self.vad(0)
+        await asyncio.sleep(0.5)
+        self.assertEqual([s for s in self.phone.of('stop') if s.get('cue')], [])
 
     async def test_a_short_backchannel_length_phrase_does_not(self):
         await self.start_reply()

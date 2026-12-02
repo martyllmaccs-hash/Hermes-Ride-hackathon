@@ -367,7 +367,7 @@ def summary_yes_prompt(logs, poster_path=None) -> str:
     if logs:
         data = ("This session's ride log(s), 1 Hz JSON lines (t epoch ms, spd km/h, lon_g G with negative = "
                 "braking, lean deg, d_m m, acc m, cal, ev): " + ', '.join(logs) + '. Next to each, a '
-                '.hz30.jsonl file may hold the whole ride sampled at 30 Hz (the tool reads it).')
+                '.hz30.jsonl file may hold the whole ride\'s motion at 60 Hz (30 Hz in older rides; the tool reads it).')
         char = ("Run this command first and use its JSON (label, why, vs, baseline_rides, caveats, features):\n"
                 f"    python3 {tool} " + ' '.join(logs) + " --rides-dir " + os.path.dirname(logs[0]) + " --json\n"
                 "Several logs given together are one ride; the baseline is the rider's other rides there.")

@@ -1,6 +1,6 @@
 // WP5 (D1, P5): the orb, phase 1. The real index.html scripts in node (tests/page_rig.js) with counted timers and
 // animation frames. Checks: the orb's DOM/classes for every display state, sleep is static (no timer, no animation
-// frame, no style write, no animated CSS), the level ring follows the gate's frame level at most 20 Hz in listening
+// frame, no style write, no animated CSS), the level ring follows the gate's frame level at most 60 Hz (1 Dec; was 20) in listening
 // only, the thinking sequence (swell, then a breath retriggered by each doo-doo tick), orb_design fallback, the
 // layout rule (min(75vw, 75vh), centred) at 320 to 430 px and landscape, show_word as a debug option, the Media
 // Session title, and nothing of the old #bg colour page left. Battery numbers (timers, frames, style writes per
@@ -183,7 +183,7 @@ const one = (sel, prop) => { const r = R.find(x => x.sel === sel); const m = r &
   }
   const scribe = awake(P, page);
   eq('listening: blue alive orb', [P.disp(), P.orb()], ['listening', 'orb d-simple s-listening']);
-  {   // level: from the gate's frame level, 20 Hz at most
+  {   // level: from the gate's frame level, 60 Hz at most (1 Dec: every 20 ms mic frame, 50 a second)
     const w0 = P.run('orb.stats().levelWrites');
     P.frames(-20, 3);
     eq('listening: loud frames grow the ring', [P.run('orb.stats().levelWrites') - w0 >= 1, /^scale\(/.test(P.lvl())], [true, true]);
@@ -194,10 +194,10 @@ const one = (sel, prop) => { const r = R.find(x => x.sel === sel); const m = r &
     const n0 = P.run('orb.stats().levelWrites');
     P.frames(-30, 50);                                                                   // 1 s of 50 Hz frames
     const perS = P.run('orb.stats().levelWrites') - n0;
-    eq('listening: 50 Hz frames -> 20 ring updates per second (at most 20 Hz)', perS, 20);
+    eq('listening: 50 Hz frames -> 50 ring updates per second (every frame; at most 60 Hz)', perS, 50);
     const n1 = P.run('orb.stats().levelWrites'), t1 = P.perf.t;
     P.run(`for (let i = 0; i < 500; i++) orb.level(-30, ${t1} + 1 + i * 2)`);            // 1 s of 500 Hz calls
-    eq('listening: even 500 calls/s -> at most 20 updates', P.run('orb.stats().levelWrites') - n1 <= 20, true);
+    eq('listening: even 500 calls/s -> at most 60 updates', P.run('orb.stats().levelWrites') - n1 <= 63, true);
     P.perf.t = t1 + 1000;
     eq('listening: the level reads the gate (no second analysis)', /gate\.level\(\)/.test(html) && !/rideFrameDb\(/.test(html.match(/<script>([\s\S]*?)<\/script>/)[1]), true);
   }
@@ -235,7 +235,7 @@ const one = (sel, prop) => { const r = R.find(x => x.sel === sel); const m = r &
     eq('speaking an MP3 segment: no level writes (the CSS pulse stays; no curve for MP3)', P.run('orb.stats().levelWrites') - w, 0);
     eq('speaking: no createMediaElementSource anywhere', /createMediaElementSource/.test(html + fs.readFileSync(path.join(ROOT, 'static', 'orb.js'), 'utf8')), false);
   }
-  {   // Fix F: speaking a WAV segment: the ring follows her voice (the envelope at audio.currentTime), at most 20/s
+  {   // Fix F: speaking a WAV segment: the ring follows her voice (the envelope at audio.currentTime), at most 60/s
     const Q = rig();
     const qp = await start(Q);
     awake(Q, qp);
@@ -253,7 +253,7 @@ const one = (sel, prop) => { const r = R.find(x => x.sel === sel); const m = r &
     const w1 = Q.run('orb.stats().levelWrites');
     Q.frames(-70, 100);                                          // 2 s of mic frames
     const per_s = (Q.run('orb.stats().levelWrites') - w1) / 2;
-    eq('F level writes while speaking: at most 20/s', [w1 - w0 > 0, per_s > 0 && per_s <= 20], [true, true]);
+    eq('F level writes while speaking: at most 60/s', [w1 - w0 > 0, per_s > 0 && per_s <= 63], [true, true]);
     eq('F ring visible while speaking: pink rim (#ffa8e2, hackathon), 60 ms transform', [decl('.d-simple.s-speaking .lvl', 'opacity'),
        /#ffa8e2/.test(decl('.d-simple.s-speaking .lvl', 'border') || ''), decl('.d-simple.s-speaking .lvl', 'transition')],
        ['1', true, 'transform 60ms linear']);
@@ -332,12 +332,12 @@ const one = (sel, prop) => { const r = R.find(x => x.sel === sel); const m = r &
       eq('P4 listening at rest after that brake: the slow drift home is at most 1 frame a second (deadband; measured 2 in 2 s)', [(mw(Q) - w1) % 7, Q.run('orb.stats().motionWrites') - n1 <= 2], [0, true]);
       mot(Q, 1, -0.5);
       const frames = Q.run('orb.stats().motionWrites') - n1;
-      eq('P4 braking 1 s at 60 Hz events: frames written, at most 20', [frames > 3, frames <= 20], [true, true]);
+      eq('P4 braking 1 s at 60 Hz events: frames written, at most 60', [frames > 3, frames <= 63], [true, true]);
       eq('P4 one frame = the seven custom properties', [(mw(Q) - w1) / frames, Object.keys(Q.els.orbm.props).sort()], [7, ['--ma', '--mk', '--mr', '--mx', '--my', '--sx', '--sy']]);
       const p = Q.els.orbm.props;
       eq('P4 braking: squashed (--sy < 1 < --sx), pushed up the screen (--my < 0)', [parseFloat(p['--sy']) < 0.97, parseFloat(p['--sx']) > 1.02, parseFloat(p['--my']) < -1], [true, true, true]);
       eq('P4 the orb\'s own transform is never written (CSS owns it; the level ring keeps its own)', [Q.els.orbm.style.transform, Q.els.orb.style.transform], [undefined, undefined]);
-      // mic frames and motion events together share one 50 ms grid: at most 20 style ticks a second in total
+      // mic frames and motion events together share one 16 ms grid: at most 60 style ticks a second in total (1 Dec)
       const t0 = Q.run('orb.stats().ticks'), l0 = Q.run('orb.stats().levelWrites'), m0 = Q.run('orb.stats().motionWrites');
       for (let i = 0; i < 150; i++) {                       // 3 s: accelerate, brake, accelerate; 50 Hz mic frames, 60 Hz motion
         Q.perf.t += 20; Q.feed(-25 - (i % 7), 1);
@@ -345,8 +345,8 @@ const one = (sel, prop) => { const r = R.find(x => x.sel === sel); const m = r &
         if (i % 5 === 0) Q.run('onMotion(__ev)');
       }
       const ticks = Q.run('orb.stats().ticks') - t0;
-      eq('P4 mic level + motion together: at most 20 style ticks per second, both written',
-         [ticks <= 60, Q.run('orb.stats().levelWrites') - l0 > 30, Q.run('orb.stats().motionWrites') - m0 > 20], [true, true, true]);
+      eq('P4 mic level + motion together: at most 60 style ticks per second, both written',
+         [ticks <= 3 * 63, Q.run('orb.stats().levelWrites') - l0 > 30, Q.run('orb.stats().motionWrites') - m0 > 20], [true, true, true]);
     }
     {   // a right turn: roll in 30 deg/s for 1 s, then hold with the turn's yaw rate and load; GPS speed 20 m/s
       mot(Q, 3, 0);
@@ -362,7 +362,7 @@ const one = (sel, prop) => { const r = R.find(x => x.sel === sel); const m = r &
       for (let i = 0; i < 3; i++) { fixAt(); mot(Q, 1, 0, i ? {} : {roll: -30}); }
       eq('P4 upright again after the corner', Math.abs(parseFloat(Q.els.orbm.props['--mr'])) < 5, true);
     }
-    {   // thinking, and speaking an MP3 segment (no level writes there): the motion still shows, 20 Hz at most
+    {   // thinking, and speaking an MP3 segment (no level writes there): the motion still shows, 60 Hz at most
       Q.msg(qp, {t: 'state', s: 'thinking', turn: 3, epoch: 'o1'});
       let n = Q.run('orb.stats().motionWrites'); mot(Q, 1, -0.5);
       const th = Q.run('orb.stats().motionWrites') - n;
@@ -370,7 +370,7 @@ const one = (sel, prop) => { const r = R.find(x => x.sel === sel); const m = r &
       qp.onmessage({data: bin(3, 0)});
       n = Q.run('orb.stats().motionWrites'); mot(Q, 1, 0.4);
       const sp = Q.run('orb.stats().motionWrites') - n;
-      eq('P4 thinking and speaking: motion frames, at most 20 a second', [Q.disp(), th > 3 && th <= 20, sp > 3 && sp <= 20, Q.run('orb.stats().levelWrites') >= 0], ['speaking', true, true, true]);
+      eq('P4 thinking and speaking: motion frames, at most 60 a second', [Q.disp(), th > 3 && th <= 63, sp > 3 && sp <= 63, Q.run('orb.stats().levelWrites') >= 0], ['speaking', true, true, true]);
     }
     {   // the setting: orb_motion 0 = off (nothing fed, nothing written); 2 = more; reduced motion = off
       const Z = rig();
@@ -426,11 +426,11 @@ const one = (sel, prop) => { const r = R.find(x => x.sel === sel); const m = r &
     await measure('speaking', -70);
     eq('battery: no JS timers or animation frames from the orb in any state',
        Object.values(battery).every(b => b.js_timers_per_s === 0 && b.animation_frames_per_s === 0), true);
-    eq('battery: level writes only in listening, <= 20/s', [battery.sleep.level_writes_per_s, battery.listening.level_writes_per_s <= 20 && battery.listening.level_writes_per_s > 0,
+    eq('battery: level writes only in listening, <= 60/s', [battery.sleep.level_writes_per_s, battery.listening.level_writes_per_s <= 63 && battery.listening.level_writes_per_s > 0,
        battery.thinking.level_writes_per_s, battery.speaking.level_writes_per_s], [0, true, 0, 0]);
-    eq('battery P4: motion frames: none asleep, at most 20/s awake; level + motion style ticks at most 20/s in every state',
-       [battery.sleep.motion_frames_per_s, battery.sleep.style_ticks_per_s, ['listening', 'thinking', 'speaking'].every(s => battery[s].motion_frames_per_s > 0 && battery[s].motion_frames_per_s <= 20),
-        Object.values(battery).every(b => b.style_ticks_per_s <= 20)], [0, 0, true, true]);
+    eq('battery P4: motion frames: none asleep, at most 60/s awake; level + motion style ticks at most 60/s in every state',
+       [battery.sleep.motion_frames_per_s, battery.sleep.style_ticks_per_s, ['listening', 'thinking', 'speaking'].every(s => battery[s].motion_frames_per_s > 0 && battery[s].motion_frames_per_s <= 63),
+        Object.values(battery).every(b => b.style_ticks_per_s <= 63)], [0, 0, true, true]);
     eq('battery: CSS animations running: sleep 0, listening 1, thinking 1, speaking 1',
        [battery.sleep.css_animations, battery.listening.css_animations, battery.thinking.css_animations, battery.speaking.css_animations], [0, 1, 1, 1]);
   }

@@ -1,7 +1,7 @@
 name: hermes-ride
 label: Hermes-Ride (motorcycle voice)
 kind: platform
-version: 0.4.1
+version: 0.4.2
 requires_hermes: ">=0.23.0"
 description: >
   Hands-free voice chat with your Hermes agent from a phone mounted on a

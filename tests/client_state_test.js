@@ -209,6 +209,37 @@ function eq(name, got, want) {
   eq('5 no idle, no done for a discarded turn', [p.sent, p.c.state().log], [[], ['cue:wake']]);
 }
 
+// 5b. iteration 1 (1 Dec): an early barge-in stop carries cue 'done': her audio stops at once and the done cue plays
+// as the rider's 'your turn' signal; a plain stop (discard, old server) still plays nothing
+{
+  const p = page();
+  p.up('b1-1');
+  p.msg('b1-1', {t: 'state', s: 'ready', turn: 4});
+  p.drain();
+  p.bin(4, 0, 'A'); p.bin(4, 1, 'B');
+  eq('5b speaking', p.c.display(), 'speaking');
+  p.msg('b1-1', {t: 'stop', turn: 4, cue: 'done'});
+  eq('5b stopped at once, the done cue is what plays', [p.c.state().dropTurns, p.audio.src, p.c.state().queue], [[4], 'cache:cues/done.m4a', []]);
+  p.drain();
+  eq('5b one done cue, no idle for the barged turn', [p.c.state().log.filter(x => x === 'cue:done').length, p.sent.filter(m => m.t === 'idle')], [2, []]);
+  p.bin(4, 2, 'C');
+  eq('5b a late segment of the barged turn stays silent', [p.c.state().queued, p.c.state().playing], [0, false]);
+}
+// 5c. review 3: the stop crossed the page's own end of the reply (idle sent, its done cue queued): no second done cue
+{
+  const p = page();
+  p.up('b1-1');
+  p.msg('b1-1', {t: 'state', s: 'ready', turn: 6});
+  p.drain();
+  const n0 = p.c.state().log.filter(x => x === 'cue:done').length;
+  p.bin(6, 0, 'A');
+  p.msg('b1-1', {t: 'end', turn: 6, segs: 1});
+  p.drain();                                                  // the segment ends: idle, the closing done cue starts
+  p.msg('b1-1', {t: 'stop', turn: 6, cue: 'done'});           // the server's barge crossed it
+  p.drain();
+  eq('5c one closing done cue, not two', p.c.state().log.filter(x => x === 'cue:done').length - n0, 1);
+}
+
 // 6. binary frame decoding
 {
   const f = ctx.rideDecodeFrame(frame(2, 70000, 513, 'RIFF'));

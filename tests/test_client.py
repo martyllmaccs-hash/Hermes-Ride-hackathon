@@ -28,10 +28,10 @@ class Page(unittest.TestCase):
         return res
 
     def test_client_state_machine(self):          # W2: cues, clips, colours, audio queue, epochs
-        self.check('client_state_test.js', 151)
+        self.check('client_state_test.js', 156)
 
     def test_gate(self):                          # W3: VAD gate on synthetic PCM
-        self.check('gate_test.js', 82)
+        self.check('gate_test.js', 102)
 
     def test_wake(self):                          # W5: regex, refractory, fallback, real spotter
         res = self.check('wake_test.js', 30)
@@ -48,7 +48,7 @@ class Page(unittest.TestCase):
         self.check('telemetry_test.js', 23)
 
     def test_hz30(self):                          # R4-2b: the whole ride at 30 Hz, the outbox cap, the page wiring
-        self.check('hz30_test.js', 34)
+        self.check('hz30_test.js', 37)
 
     def test_live(self):                          # R4-3: voice_mode live on the page (live.js)
         self.check('live_test.js', 63)
@@ -92,12 +92,12 @@ class Page(unittest.TestCase):
     def test_page_tap_to_wake(self):              # 10 Nov: double tap wakes like "Hey Lana"; no mute; #stop as big as #resetbar
         self.check('page_tapwake_test.js', 38)
 
-    def test_page_orb(self):                      # WP5: orb states, static sleep, 20 Hz level, thinking beats, layout
+    def test_page_orb(self):                      # WP5: orb states, static sleep, 60 Hz level (1 Dec), thinking beats, layout
         res = self.check('page_orb_test.js', 100)
         for state, b in res['battery'].items():
             self.assertEqual((b['js_timers_per_s'], b['animation_frames_per_s']), (0, 0), state)
-            self.assertLessEqual(b['style_ticks_per_s'], 20, state)      # P4: level ring + motion frame share the grid
-        self.assertLessEqual(res['battery']['listening']['level_writes_per_s'], 20)
+            self.assertLessEqual(b['style_ticks_per_s'], 60, state)      # P4: level ring + motion frame share the grid
+        self.assertLessEqual(res['battery']['listening']['level_writes_per_s'], 60)
         self.assertEqual(res['battery']['sleep']['motion_frames_per_s'], 0)
 
     def test_orb_motion(self):                    # P4: lean from gyro + turn rate (not accel roll), brake, bump, gain
@@ -116,7 +116,7 @@ class Page(unittest.TestCase):
         self.check('page_cue_hold_test.js', 11)
 
     def test_page_background(self):               # Fix B: mic back after the home screen; Tap overlay as the fallback
-        self.check('page_background_test.js', 48)
+        self.check('page_background_test.js', 57)
 
     def test_gate_floor(self):                    # R8: adaptive VAD (noise floor + margin) and the per-second levels
         self.check('gate_floor_test.js', 30)

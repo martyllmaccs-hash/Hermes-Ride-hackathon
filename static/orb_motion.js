@@ -1,5 +1,5 @@
 // P4: the orb moves and deforms with the motorcycle. Pure: the page feeds every DeviceMotion sample (feed), the GPS
-// speed (setSpeed) and the telemetry calibration (setCal); orb.js asks for a frame() on its 20 Hz grid while the orb is
+// speed (setSpeed) and the telemetry calibration (setCal); orb.js asks for a frame() on its 60 Hz grid while the orb is
 // awake and writes it as CSS custom properties on #orbm. frame() is null when nothing moved (deadband: no style write).
 // No timer, no animation frame; tests/orb_motion_test.js runs synthetic rides through it.
 //

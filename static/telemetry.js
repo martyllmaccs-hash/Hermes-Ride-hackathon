@@ -177,7 +177,11 @@ function RideTelemetry(opts) {
 // calibration settles they are null (counted in `uncal`; analysis skips them); yaw needs only `down`. Samples go out
 // in chunks of at most chunk_s: {kind:'hz30', t0, t, hz, motion_ms, uncal, s}; a chunk also closes idle_ms after the
 // motion stops (page in the background). About 20 bytes a sample, ~0.6 KB/s, ~2.2 MB per riding hour.
-const RIDE_HZ30_DEFAULTS = {hz: 30, chunk_s: 30, idle_ms: 1000};
+// 1 Dec: 60 Hz (the phone delivers DeviceMotion at 60 Hz, motion_ms 16.7). The kind and the file keep the hz30 name.
+// raw: every native DeviceMotion event is one sample at its own time (no slot): at the phone's own rate, a 1/60 s slot
+// grid merges events that jitter into the same slot and loses about a third of them. hz stays the nominal rate.
+// max_samples: a chunk also closes here, under the server's 3200 (a phone faster than ~100 Hz would overflow 30 s)
+const RIDE_HZ30_DEFAULTS = {hz: 60, raw: true, chunk_s: 30, idle_ms: 1000, max_samples: 3000};
 
 function rideHz30Sample(m, cal) {         // one (mean) motion sample -> [lon_g, lat_g, lean, pitch, yaw] or nulls
   if (!cal || !cal.down || !m || !m.g) return [null, null, null, null, null];
@@ -219,6 +223,19 @@ function RideHz30(opts) {
     if (lastT !== null && t > lastT && t - lastT < 1000) { gaps.push(t - lastT); if (gaps.length > 120) gaps.shift(); }
     lastT = t;
     if (Number.isFinite(intervalMs) && intervalMs > 0) { ivals.push(intervalMs < 1 ? intervalMs * 1000 : intervalMs); if (ivals.length > 120) ivals.shift(); }
+    if (o.raw) {                          // one event, one sample, at its own time
+      let rt = Math.round(t);
+      if (lastSample !== null && rt <= lastSample) {
+        if (lastSample - rt > 5) return;  // the clock stepped back: drop until it catches up
+        rt = lastSample + 1;              // two events in one ms: keep both, 1 ms apart
+      }
+      const rec = {t: rt, v: rideHz30Sample({g: m.g, la: m.la || [0, 0, 0], rot: m.rot || null}, c || null)};
+      if (cur && (rec.t - cur.s[0].t >= chunkMs || cur.s.length >= o.max_samples)) close();
+      if (!cur) cur = {s: []};
+      cur.s.push(rec);
+      lastSample = rec.t;
+      return;
+    }
     const k = Math.floor(t / slotMs);
     if (slot !== null && k !== slot) flush();
     if (k !== slot) { slot = k; acc = {n: 0, g: [0, 0, 0], la: [0, 0, 0], rot: [0, 0, 0], rn: 0}; }

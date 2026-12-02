@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.4.2 (2026-12-01)
+
+### Interrupting her by voice stops her at once (Hermes engine)
+On the `hermes` speech engine a barge-in was judged only on the finished clip, so she talked over the rider's whole
+phrase and then went quiet with no cue. Now the page counts the rider's voiced time while her reply plays, frame by
+frame (`gate.js`: the same strict or relaxed voiced runs as the window timer, dips up to 300 ms allowed). At about
+`hermes_barge_s` (1 s) of real voice it sends `{t:'barge'}`, she stops at once and the phone plays the done cue: the
+rider's 'your turn, talk now' signal. What he said while she talked is only the interrupt: it is dropped
+(`dropped: barge_only`) and he says it again after the cue (the rider's choice). When the cue ends the page closes
+that VAD run, so the repeat starts fresh. A cough, a bump or a gust never adds up to a barge: the VAD edge span
+(stretched by the 2 s hangover) is no longer used, and the old finished-clip rule that judged by it is gone. No
+barge-in while a clarify question waits for its answer. New frames: page `{t:'barge'}`, server stop `"cue":"done"`,
+hello `vad.barge_ms`. The native iOS app (RideKit) needs the same gate change before it barges this way.
+
+### The mic comes back after an app switch
+Ride logs showed the pattern: after switching apps, iOS can leave the page's AudioContext reporting `running` while
+it renders nothing. A context that came back `suspended` or `interrupted` recovered every time (25 of 25); one that
+said `running` failed 12 of 15 returns and 14 of 14 taps, each ending in a kill and a fresh start. The page never
+replaced a `running` context, so every retry and every tap fed a fresh mic into a dead one.
+- A restart that gets no frame on a `running` context now replaces that context too.
+- A tap while the mic is dead builds and resumes a fresh AudioContext inside the gesture (iOS starts a context only
+  from a tap) and the recapture adopts it, with no wait on the old one. One tap brings the mic back; no reload, no
+  second permission prompt. Losing the mic while switched away is unchanged.
+- One tap, one context: a tap on the overlay is a pointerdown and a click (a double tap two pointerdowns); while a tap
+  revive is in flight a second gesture only unlocks audio, and a leftover tap context is closed when the mic is back
+  (a read-only review reproduced an orphan context that later tore down a healthy mic).
+- A tap during an automatic restart is not lost: the restart adopts the tap's context instead of a suspended one, and
+  a tap after a failed tap attempt (the overlay back up) gets its own fresh context and revive.
+- Only a `running` context that gave no frame is replaced: a muted track with frames flowing (a call, Siri) keeps it.
+- A replaced context also stops the live-voice PCM schedule, which ran on the old context's clock.
+
+### 60 Hz
+- **Motion log at 60 Hz, every native event**: the page records each DeviceMotion event as one sample at its own
+  time (`hz: 60` in the chunk, still `<ride>.hz30.jsonl`). At the phone's own rate a 1/60 s slot grid merged
+  jittered events and lost about a third of them, so there are no slots any more. About 4.4 MB per riding hour; a
+  telemetry batch carries 6 chunks (was 12). The server stores 30 Hz chunks (older pages) and 60 Hz ones, each with
+  its rate; before this it dropped any chunk that was not 30 Hz. Each sample carries the event's own time when it agrees with
+  the wall clock within 500 ms (WebKit's event clock stops while the phone sleeps), two in one ms 1 ms apart, and a chunk also closes at 3000 samples, under the server's limit. The analysis uses the
+  measured rate of a raw run (the phone sets it: Low Power can give ~30 Hz), not the nominal 60.
+- **Braking analysis counts time, not samples**: its 'one sample' is 1/30 s at any rate (the 3-sample median, the
+  5-sample mean, a single-sample drop or rise, 'within two samples'), so a 60 Hz ride gets the same verdicts as the
+  same riding at 30 Hz (tested on every fixture) and compares with the rider's 30 Hz rides. 30 Hz runs take exactly
+  the old code path.
+- **Orb at up to 60 fps** (was a 50 ms grid, about 16 fps in practice since it only ticked on 20 ms mic frames):
+  it now writes on every mic frame and motion event, about 50 a second awake. Asleep it still does no work at all.
+
 ## 0.4.1 (2026-12-01)
 
 ### Public Hermes surfaces only (catalog rule 9)

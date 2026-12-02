@@ -223,6 +223,7 @@ const C = RideClient({
   cueUrl: p => cueUrls[p] || p,
   send, render, tone: g => onTone(g), toneStop: stopTone,
   cue: on => gate.hold(on),
+  barged: () => gate.bargeAck(),         // iteration 1: the server stopped her on our barge (the cue's end closes the run)
   envelope: rideWavEnvelope,             // Fix F: the orb follows her voice (WAV segments)              // Fix A: our own cues and clips never reach Scribe or the wake spotter
 });
 function onTone(gain) { orb.tone(); playTone(gain); }   // a doo-doo tick: the thinking orb breathes with it (WP5)
@@ -414,6 +415,7 @@ const gate = RideGate({engine: 'sherpa'}, ev => {
     else if (route === 'phone') stt.audio(ev.pcm);
     else sendPcm(ev.pcm);
   } else if (ev.e === 'vad') send({t: 'vad', s: ev.s, at: ev.at});
+  else if (ev.e === 'barge') send({t: 'barge', at: ev.at});   // iteration 1: ~1 s of real voice while she speaks
   else if (ev.e === 'state') {
     C.setGate(ev.s);
     send({t: 'gate', s: ev.s, db: isFinite(gate.level()) ? Math.round(gate.level() * 10) / 10 : null, ...(ev.why ? {why: ev.why} : {})});   // AUD-V2-06: the server route checks the wake word itself while probing; R6c: db = the last frame's level, for the gate_log
@@ -475,7 +477,8 @@ function rideFloorDb(x) {
 function configureGate() {               // cfg from hello: thresholds, pre-roll, window length
   const v = cfg.vad || {};
   gate.configure({base_db: v.base_db, k: v.k, cap_db: v.cap_db, hangover_ms: v.hangover_ms, floor_db: rideFloorDb(v.floor_db),
-                  preroll_ms: v.preroll_ms, wake_preroll_ms: v.wake_preroll_ms, window_s: cfg.window_s});
+                  preroll_ms: v.preroll_ms, wake_preroll_ms: v.wake_preroll_ms, window_s: cfg.window_s,
+                  barge_ms: typeof v.barge_ms === 'number' && v.barge_ms >= 0 ? v.barge_ms : undefined});
 }
 
 // R6: live tuning. {t:'tune', vad:{base_db}, wake:{threshold}} from the server mid-ride. The gate takes a new VAD
@@ -581,6 +584,7 @@ async function startWake() {
 }
 
 // ---- mic: AudioWorklet 20 ms frames -> gate (+ the wake spotter while asleep)
+let pendingAc = null;                    // made inside a revive tap, adopted by the next startMic
 let ac = null, lastFrame = 0, frameN = 0, micStarted = 0, nomicSaid = false, micTracks = [], micNode = null;
 const stopStream = st => { try { st.getTracks().forEach(t => t.stop()); } catch (e) {} };
 // AUD-R3-01: Stop is terminal. capGen is the stop generation: Stop bumps it and cancels a queued recovery timer; an
@@ -604,7 +608,8 @@ async function startMic() {
     if (!ac) {
       const AC = window.AudioContext || window.webkitAudioContext;      // R3-7: older WebKit has the prefix only
       if (!AC) throw Object.assign(new Error('no Web Audio in this browser'), {name: 'NotSupportedError'});
-      fresh = new AC();
+      fresh = pendingAc || new AC();     // a context the tap made (and resumed) inside the gesture, else a new one
+      pendingAc = null;
       if (!fresh.audioWorklet) throw Object.assign(new Error('AudioWorklet not supported (iOS 14.5 or newer needed)'), {name: 'NotSupportedError'});
       await deadline(fresh.audioWorklet.addModule('worklet.js'), WAIT.worklet, 'worklet');
       if (fenced()) throw stoppedErr();
@@ -683,6 +688,7 @@ function micEvidence(why, ok, acBefore, gapMs, n) {
 // A context that does not come back is replaced, not reused: close it and forget it, so startMic() (and the next tap)
 // builds a fresh AudioContext + worklet (round 3; a context left interrupted / suspended needs a gesture iOS may refuse).
 function dropAudioContext() {
+  try { livePcmStop(); } catch (e) {}    // review: livePcmAt is on the old context's clock; its sources die with it
   const old = ac; ac = null;
   if (toneBus) { try { toneBus.disconnect(); } catch (e) {} toneBus = null; }
   if (old) { try { old.onstatechange = null; } catch (e) {} try { Promise.resolve(old.close && old.close()).catch(() => {}); } catch (e) {} }
@@ -710,6 +716,8 @@ function micRevive(why) {
   reviving = (async () => {
     const n0 = frameN;
     let ok = false;
+    const viaTap = !!pendingAc;              // the tap already replaced the context: nothing old to wait for
+    if (!viaTap) {
     try { if (ac && ac.state !== 'running' && ac.state !== 'closed') await deadline(ac.resume(), WAIT.resume, 'audio resume'); }
     catch (e) { diag('revive: resume failed (' + (e && e.name) + ')'); }
     // A context that did not come back is replaced, except while iOS reports it as 'interrupted': that is the call /
@@ -719,10 +727,15 @@ function micRevive(why) {
       dropAudioContext();                // did not come back: startMic builds one
     }
     await new Promise(r => setTimeout(r, WAIT.revive));
+    }
     if (capStopped || gen !== capGen) return;
     const live = micTracks.some(t => t.readyState !== 'ended' && !t.muted);
-    if (frameN > n0 && live) { ok = true; diag('mic ok after ' + why); }
+    if (!viaTap && frameN > n0 && live) { ok = true; diag('mic ok after ' + why); }
     else {
+      // Ride logs (1 Dec): after an app switch iOS can leave the context saying 'running' while it renders nothing
+      // (0 of 14 taps recovered on such a context). No frame on a 'running' context: it is dead, replace it too.
+      // a context the tap made inside its gesture is waiting: the restart uses it, never a suspended old one
+      if (ac && (pendingAc || (ac.state === 'running' && frameN === n0))) dropAudioContext();
       if (micNode) { micNode.port.onmessage = null; try { micNode.disconnect(); } catch (e) {} micNode = null; }
       micTracks.forEach(t => { try { t.stop(); } catch (e) {} });
       micTracks = [];
@@ -740,7 +753,10 @@ function micRevive(why) {
     okOut = ok;
     micEvidence(why, ok, acBefore, gap0, attempt);
   })().finally(() => {
-    reviving = null; showMic();
+    reviving = null; tapCtx = false; showMic();
+    if (okOut && pendingAc) {              // never let a leftover tap context pass for a tap later
+      const p = pendingAc; pendingAc = null; try { Promise.resolve(p.close && p.close()).catch(() => {}); } catch (e) {}
+    }
     // A queued signal means "try again"; when this attempt already succeeded there is nothing to try, and re-running
     // it here is what made one interruption cost two attempts (and two evidence frames).
     if (reviveQueued && !capStopped && !okOut) { const w = reviveQueued; reviveQueued = null; setTimeout(() => micRevive(w), 0); }
@@ -756,9 +772,29 @@ function gestureUnlock() {
   try { if (ac && ac.state !== 'running' && ac.state !== 'closed') Promise.resolve(ac.resume()).catch(() => {}); } catch (e) {}
   try { if (A.paused !== false) { A.src = 'silence.mp3'; Promise.resolve(A.play()).catch(() => {}); } } catch (e) {}
 }
+// A tap while the mic is dead replaces the AudioContext inside the gesture (iOS starts a context only from a tap); the
+// old one may say 'running' and render nothing. startMic adopts the new one (pendingAc).
+let tapCtx = false;                      // a revive with a tap-made context is in flight (cleared when it ends)
+function gestureContext() {
+  if (pendingAc) { try { Promise.resolve(pendingAc.resume()).catch(() => {}); } catch (e) {} return; }
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  dropAudioContext();
+  try { pendingAc = new AC(); tapCtx = true; Promise.resolve(pendingAc.resume()).catch(() => {}); } catch (e) { pendingAc = null; }
+}
 function gestureRevive() {
   gestureUnlock();                       // inside the gesture, before any await
   if (capStopped || !micStarted) return null;
+  // Review (1 Dec): one tap on the overlay is a pointerdown AND a click, and a double tap is two pointerdowns. While a
+  // tap revive is in flight a second gesture only unlocks audio: a second context made here was never closed and
+  // left a stale pendingAc that tore down a healthy mic at the next return.
+  // Only while that attempt has not given up: when it shows the Tap overlay its context failed (reviveTap(true) clears
+  // tapCtx), and this tap makes a fresh one and queues a revive (review 2: else the tap was swallowed)
+  if (tapCtx && reviving) {
+    if (pendingAc) { try { Promise.resolve(pendingAc.resume()).catch(() => {}); } catch (e) {} }
+    return reviving;
+  }
+  gestureContext();
   reviveNext = 0;
   return micRevive('tap');
 }
@@ -768,6 +804,7 @@ document.addEventListener('visibilitychange', () => { if (document.visibilitySta
 // gesture: resume the AudioContext, unlock <audio> (only if it is idle: never cut a cue or reply), then revive.
 let tapShown = false;
 function reviveTap(on) {
+  if (on) tapCtx = false;                // an attempt that gives up frees the next tap to build a fresh context
   tapShown = !!on && !capStopped;
   const el = $('rv'); if (el) el.hidden = !tapShown;
 }
@@ -798,6 +835,7 @@ function stopCapture(why) {
   micTracks.forEach(t => { try { t.enabled = false; } catch (e) {} try { t.stop(); } catch (e) {} });
   micSrcs.forEach(n => { try { n.disconnect(); } catch (e) {} }); micSrcs = [];
   if (ac) { try { ac.onstatechange = null; Promise.resolve(ac.close && ac.close()).catch(() => {}); } catch (e) {} }
+  if (pendingAc) { const p = pendingAc; pendingAc = null; try { Promise.resolve(p.close && p.close()).catch(() => {}); } catch (e) {} }
   try { orb.show('sleep'); } catch (e) {}
   micStarted = 0;
   const off = micTracks.length > 0 && micTracks.every(t => t.readyState === 'ended');
@@ -956,7 +994,14 @@ function onMotion(e) {
   const m = {g, la: la || [0, 0, 0], rot: rr && rr.alpha != null ? [rr.beta, rr.gamma, rr.alpha] : null};
   tel.onMotion(m);
   lastMotion = Date.now();
-  hz30.onMotion(m, lastMotion, tel.calibration(), e.interval);
+  // 0.4.2: the sample's time is the event's own (sensor dispatch) time, not when this handler ran: a busy main thread
+  // delivers queued events back to back, and Date.now() then puts several in the same ms
+  // Anchored to the wall clock: WebKit's event clock stops while the phone sleeps, so a stamp more than 500 ms off
+  // Date.now() is not trusted (review 2) and the handler's time is used instead.
+  const ets = (typeof performance !== 'undefined' && performance.timeOrigin && Number.isFinite(e.timeStamp) && e.timeStamp > 0)
+    ? performance.timeOrigin + e.timeStamp : NaN;
+  const et = Number.isFinite(ets) && Math.abs(ets - lastMotion) <= 500 ? ets : lastMotion;
+  hz30.onMotion(m, et, tel.calibration(), e.interval);
   if (orbMotion.gain()) { const t = clock(); orbMotion.feed(m, t); orb.motion(t); }   // P4: the same sample moves the orb
 }
 function startGps() {
@@ -993,7 +1038,7 @@ function flushTelemetry(force) {
 }
 // R4-2b: a chunk is ~20-35 KB (30 s at 30 Hz), so 12 per batch stay well under the 1 MB WebSocket frame. After a long
 // signal gap the backlog drains batch by batch: the ack of a full batch sends the next one at once.
-const HZ30_PER_BATCH = 12;
+const HZ30_PER_BATCH = 6;                // 1 Dec: 60 Hz chunks are twice the size (~40-70 KB): 6 per batch
 let lastBatchFull = false;
 function onAck(m) {
   if (m.ride !== RIDE) return;
