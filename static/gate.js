@@ -251,6 +251,19 @@ function RideGate(opts, emit) {
     if (on) { if (state === 'awake' || state === 'window') setState('speaking'); }   // D1: a probe stays a probe (wake word first)
     else if (state === 'speaking') { lastActivity = t; relaxFrom = relaxTurn = t; setState('window'); }
   }
+  // Reply in sleep (ride of 5 Dec): at speed the window timer cut the rider mid-sentence, the server kept his words and
+  // answered, and her reply played into a sleeping gate, so no window followed it. The page calls this when a reply
+  // to his own turn starts while asleep (never for a notice, never muted or stopped): straight to speaking, with no
+  // pre-roll (the sleep ring is not his words) and no wake frame, so her end gives the usual window.
+  function replyOpen() {
+    if (state !== 'sleep') return false;
+    ring.length = 0; relaxRun = relaxBursts = 0; bargeMs = bargeGap = 0; bargeSent = false; bargeEnd = false;
+    speech = false; loud = 0; quietMs = 0;   // review: a run begun in sleep sent no start edge, so it must send no end
+    lastActivity = t; relaxFrom = relaxTurn = t;
+    setState('speaking', 'reply');          // first: the page's 'open' handler sees speaking (no live session for it)
+    openStt(0);
+    return true;
+  }
   function heard() { lastActivity = lastHeard = t; }   // R3-5: Scribe recognised speech now (it may be under the VAD threshold)
   function setBusy(on) { busy = !!on; if (!busy) { lastActivity = t; relaxFrom = relaxTurn = t; } }
   function setSpeed(kmh) { speed = Number.isFinite(kmh) ? kmh : 0; }
@@ -260,7 +273,7 @@ function RideGate(opts, emit) {
   }
   function setEngine(name) { o.engine = name === 'transcript' ? 'transcript' : 'sherpa'; }
   function takeSentMs() { const s = sentMs; sentMs = 0; return s; }
-  return {feed, hold, bargeAck, held: () => held || tailLeft > 0, wake, probeResult, sleep, dropPreroll, setSpeaking, setBusy, heard, setSpeed, threshold, takeSentMs, configure, setEngine, levels,
+  return {feed, hold, bargeAck, replyOpen, held: () => held || tailLeft > 0, wake, probeResult, sleep, dropPreroll, setSpeaking, setBusy, heard, setSpeed, threshold, takeSentMs, configure, setEngine, levels,
           opts: () => Object.assign({}, o),
           state: () => state, speech: () => speech, isOpen: () => open, now: () => t, prerollFrames: () => ring.length,
           level: () => lastDb};

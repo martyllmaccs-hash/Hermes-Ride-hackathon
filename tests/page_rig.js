@@ -28,6 +28,8 @@ function loadPage(over) {
     // P4: custom properties (the orb's motion frame): kept in e.props, counted in e.propWrites
     e.props = {}; e.propWrites = 0;
     Object.defineProperty(e.style, 'setProperty', {enumerable: false, value(k, v) { e.props[k] = String(v); e.propWrites++; }});
+    // 12 Dec 2026, the fluid orb: a <canvas> gets a fake 2D context that records what is drawn (fakeCtx below)
+    if (e.tagName === 'CANVAS') { e.width = 300; e.height = 150; e.getContext = type => (type === '2d' ? (e.ctx2d = e.ctx2d || fakeCtx()) : null); }
     const set = () => new Set(String(e.className).split(/\s+/).filter(Boolean));
     e.classList = {
       contains: c => set().has(c),
@@ -98,6 +100,31 @@ function loadPage(over) {
   r.msg = (ws, m) => ws.onmessage({data: JSON.stringify(m)});
   r.pages = () => r.sockets.filter(s => s.url.endsWith('/ws'));
   return r;
+}
+// A fake CanvasRenderingContext2D: every method call is counted by name in calls; ops counts the drawing ones (fill,
+// stroke, clearRect, fillRect, fillText, strokeText); the last clearRect arguments and the style of each fill / stroke
+// are kept (the most recent 400). Gradients are inert objects. Style properties are plain fields.
+function fakeCtx() {
+  const DRAW = new Set(['fill', 'stroke', 'clearRect', 'fillRect', 'fillText', 'strokeText']);
+  const t = {calls: {}, ops: 0, clears: [], painted: [], fillStyle: '', strokeStyle: '', globalAlpha: 1, lineWidth: 1};
+  const keep = (a, x) => { a.push(x); if (a.length > 400) a.shift(); };
+  const grad = () => ({stops: 0, addColorStop() { this.stops++; }});
+  return new Proxy(t, {
+    get(o, k) {
+      if (k in o) return o[k];
+      if (typeof k !== 'string') return undefined;
+      return (...a) => {
+        o.calls[k] = (o.calls[k] || 0) + 1;
+        if (DRAW.has(k)) o.ops++;
+        if (k === 'clearRect') keep(o.clears, a);
+        if (k === 'fill' || k === 'fillRect') keep(o.painted, {op: k, style: String(o.fillStyle), alpha: o.globalAlpha});
+        if (k === 'stroke') keep(o.painted, {op: k, style: String(o.strokeStyle), width: o.lineWidth});
+        if (k === 'createRadialGradient' || k === 'createLinearGradient') return grad();
+        return undefined;
+      };
+    },
+    set(o, k, v) { o[k] = v; return true; },
+  });
 }
 function frame(db) {
   const a = Math.sqrt(2) * 32768 * Math.pow(10, db / 20), f = new Int16Array(320);

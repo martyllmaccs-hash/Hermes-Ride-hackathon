@@ -91,22 +91,30 @@ edges and telemetry, not your audio.
   fits in landscape too). Sleep = pure black and static (no animation, no timers, no style writes); listening = blue,
   a slow breath, plus a ring that follows your voice level (the mic frame level the gate already measures); thinking =
   swells to bright white for about 1 s, then breathes slowly, each breath restarted on the "doo, doo" tone; speaking =
-  blue with a pulse (the ring follows the reply's level for WAV segments); offline / reconnecting / connecting = a slow
-  amber pulse. The look (`orb_design` / `RIDE_ORB_DESIGN`, default `simple`): a halo, light drifting slowly inside the
-  core and a glass shell with a sky highlight; `plain` is the flat orb without those; unknown names fall back to
-  `simple`. Everything is CSS, and only opacity and transform ever change. `show_word` (`RIDE_SHOW_WORD`, default off)
-  shows the state word under it for debugging.
-- **The orb moves with the motorcycle** (`static/orb_motion.js`): while it is awake it takes the phone's motion
-  sensors, at most 20 style updates a second (CSS custom properties; CSS transitions smooth them), none asleep.
-  - *Lean*: the orb counter-leans like a spirit level: its light and its top stay under the real sky while the phone
-    leans with the bike. A leaned motorcycle has almost no lateral G (gravity plus cornering force stay along the
-    bike's own vertical), so lean is **not** read from the accelerometer: it is the gyro's roll rate, held by the turn
-    rate and GPS speed (`sin(lean) = v x yaw rate / g`). Without GPS speed it shows the roll and drifts back upright
-    in a few seconds.
-  - *Braking* squashes the orb and pushes it up the screen (forward); *accelerating* stretches it and pulls it back.
-  - *Bumps* kick a short jelly wobble (settled in under a second); the extra load in a turn or a dip presses it flatter.
-  - `orb_motion` (`RIDE_ORB_MOTION`, default `1`, `0` to `2`): how strong; `0` switches it off, and so does the
-    phone's "reduce motion" setting. It assumes the phone is mounted with the screen facing you.
+  pink with a pulse (the ring follows the reply's level for WAV segments); offline / reconnecting / connecting = a slow
+  amber pulse. The look is one fixed design: a halo, a glassy drop of fluid with light drifting slowly inside it and
+  a thin membrane ring around it (`static/orb_fluid.js`, drawn on two canvases by `static/orb.js`). `orb_design`
+  (`RIDE_ORB_DESIGN`) is still accepted but every name, `plain` included, shows this orb (the flat `plain` look was
+  retired on 12 Dec 2026). Breathing, swell and pulses are CSS (opacity and transform only); the canvases are painted
+  only when the drop or the ring moves. `show_word` (`RIDE_SHOW_WORD`, default off) shows the state word under it for
+  debugging.
+- **The orb moves with the motorcycle** (`static/orb_motion.js` -> `static/orb_fluid.js`): while it is awake it takes
+  the phone's motion sensors, at most 60 updates a second on the grid it shares with the mic level, none asleep or
+  muted, and nothing at all while nothing changes (no timer, no animation frame).
+  - *Lean*: the orb slides left or right with the lean (0.25 of its radius at 30 degrees, at most 0.30): the only
+    way it moves on the screen; its highlights stay fixed. A leaned motorcycle has almost no lateral G (gravity plus
+    cornering force stay along the bike's own vertical), so lean is **not** read from the accelerometer: it is the
+    gyro's roll rate, held by the turn rate and GPS speed (`sin(lean) = v x yaw rate / g`). Without GPS speed it shows
+    the roll and drifts back upright in a few seconds.
+  - *Braking* draws the drop into a tail up the screen (forward), *accelerating* into a tail down the screen; the
+    tail is linear in g (2.4 body radii of extra length at 1 g) and the bright centre stays put. A viscous spring
+    (1.7 Hz, damping 0.5) gives it inertia and a small wobble on release. Under 0.4 g the membrane ring is only
+    pressed onto the drop at the front; from 0.4 g (fully at 0.55 g) it tears at the tail side and sheds particles
+    that fall the same way as the tail. Below 0.02 to 0.06 g nothing is drawn (sensor noise). Bumps and load no
+    longer move it.
+  - `orb_motion` (`RIDE_ORB_MOTION`, default `1`): `0` switches the motion off, any other value switches it on (no
+    scaling), and the phone's "reduce motion" setting switches it off and stops all drawing beyond one paint per
+    state. It assumes the phone is mounted with the screen facing you.
 - **Wake by double tap** (10 Nov): two taps anywhere within `double_tap_ms` (default 350 ms, `RIDE_DOUBLE_TAP_MS`,
   150 to 1000) wake Lana exactly like saying "Hey Lana": the same wake cue, the same conversation window, the same
   `{t:'wake'}` frame (so the server log cannot tell a tap from a spoken wake). It works only while she is asleep (for
@@ -625,7 +633,7 @@ rendered once with `tools/render_status_clips.py`.
 - **Reply text** goes to ElevenLabs TTS (Flash/Turbo **$0.04 per 1K characters**, same page) unless Hermes's own
   TTS speaks it.
 - **The server sees**: your transcribed words, VAD edges (speech on/off times), telemetry (1 Hz records with
-  position at 6 decimals, speed, heading, calibrated lean and G, events; the 30 Hz motion stream without position), per-minute summaries, and usage numbers.
+  position at 6 decimals, speed, heading, calibrated lean and G, events; the 60 Hz motion stream without position, 30 Hz before 0.4.2), per-minute summaries, and usage numbers.
 - **Location and motion data go to your model provider**: each turn's context line contains current speed,
   heading, position (4 decimals, ~10 m), lean, acceleration, the "since last turn" summary and the ride-log path;
   it is stored in the session history like any message. The agent can read the full ride log with its tools.
@@ -645,7 +653,7 @@ rendered once with `tools/render_status_clips.py`.
   context like any other turn. The card's *Yes* button sends a prompt that asks that session's agent to run
   `tools/ride_character.py` over the ride logs (read-only) and to answer in chat.
 - **Writes** under `<hermes home>/plugin-data/hermes-ride/`: `summaries/card-<id>.html` (the card's yes/no
-  widget), `cron_ride_jobs.json` (ids of cron jobs meant for Ride, at most 500), `whistle/` (Whistle only: one temporary WAV per phrase, deleted after it), `logs/turns.jsonl` (turns, transcripts, dropped
+  widget), `cron_ride_jobs.json` (ids of cron jobs meant for Ride, at most 500), `whistle/` (Whistle only: one temporary WAV per phrase, deleted after it), `whistle/retained/` (only while you have created the `whistle/KEEP_AUDIO` switch file yourself: a WAV copy of each phrase clip, sent or dropped, for tuning, until `keep_audio_mb` is reached; off by default), `logs/turns.jsonl` (turns, transcripts, dropped
   utterances, usage, ride summaries; rotated 5 MB × 3) and `rides/<ride>.jsonl` (the 1 Hz ride logs; not rotated —
   delete old rides yourself), and next to each `rides/<ride>.hz30.jsonl` (the whole ride at 60 Hz, 30 Hz before 0.4.2, in chunks
   of up to 30 s, one per line: start time, rate, forward/lateral G, lean, pitch and yaw rate, no position; about 4.4 MB

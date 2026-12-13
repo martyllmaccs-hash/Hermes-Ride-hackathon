@@ -236,5 +236,27 @@ const inside = (P, id, anc) => { for (let n = P.els[id]; n; n = n.parentElement)
     await tick(1000);
     eq('13 no result at all: still reloads after busy_ms', S.reloads.length, 1);
   }
+  {   // 14. the panel glides in and out (CSS only, no timer, no animation frame). Closed = the hidden attribute as before,
+      //     but drawn as moved down, transparent and invisible instead of display:none, so the change can transition.
+      //     #reveal lets touches through where nothing is shown, so the double tap still wakes on the empty screen.
+    const CSS = HTML.replace(/@media[^{]*\{([^{}]*\{[^}]*\})*\}/g, '');          // top-level rules only
+    const rule = sel => { const m = CSS.match(new RegExp(sel.replace(/[[\]#().:]/g, '\\$&') + '\\{([^}]*)\\}')); return m ? m[1] : ''; };
+    const open = rule('#rpanel'), shut = rule('#rpanel[hidden]');
+    eq('14 the closed panel is not display:none (it can animate)', /display:none/.test(shut) || /#rpanel\[hidden\][^{]*\{[^}]*display:none/.test(HTML.replace(/#reveal\[hidden\],/, '')), false);
+    eq('14 closed: moved down, transparent, invisible, untouchable', [/transform:translateY\(\d+px\)/.test(shut), /opacity:0\b/.test(shut),
+       /visibility:hidden/.test(shut), /pointer-events:none/.test(shut)], [true, true, true, true]);
+    eq('14 the panel transitions transform and opacity (200 to 400 ms)', [/transition:[^;]*transform (\d+)ms/.test(open) && +open.match(/transform (\d+)ms/)[1] >= 200 && +open.match(/transform (\d+)ms/)[1] <= 400,
+       /opacity \d+ms/.test(open)], [true, true]);
+    eq('14 closing hides it only after the glide (visibility delayed)', /visibility 0s \d+ms/.test(shut), true);
+    eq('14 the reveal before setup is still display:none', /display:none/.test(rule('#reveal[hidden]')), true);
+    eq('14 #reveal passes touches through, the grabber and the open panel take them', [/pointer-events:none/.test(rule('#reveal')),
+       /pointer-events:auto/.test(rule('#grab')), /pointer-events:auto/.test(rule('#reveal.open'))], [true, true, true]);
+    eq('14 reduced motion: no glide', /prefers-reduced-motion:reduce\)\{[^@]*#rpanel[^{]*\{transition:none/.test(HTML), true);
+    const P = await start();
+    P.reveal();
+    eq('14 open and close still flip the hidden attribute (logic unchanged)', P.els.rpanel.hidden, false);
+    P.down(1, 200, 500, P.body); P.t += 50; P.move(1, 200, 560, P.body); P.up(1, 200, 560, P.body);
+    eq('14 closed again', P.els.rpanel.hidden, true);
+  }
   T.done();
 })().catch(e => T.crash(e));

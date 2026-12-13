@@ -353,6 +353,10 @@ function RideClient(io) {
     if (gate === 'sleep' || gate === 'probe') return 'sleep';     // WP3 (P2): a probe is still asleep for the rider
     return recog ? 'listening' : 'connecting';
   }
+  // Reply in sleep: is the reply now shown the answer to the rider's own turn? Rider turns get a 'thinking' frame with
+  // their id (cuedThinking); notices (cron, approval lines) never do. Muted never counts.
+  function riderReply() { return spkTurn !== null && !muted && cuedThinking.has(spkTurn); }
+  function speakingTurn() { return spkTurn; }
   function nowPlaying() {                  // Fix F: what the <audio> element plays now (the orb reads env)
     return cur ? {kind: cur.kind, turn: cur.turn, seq: cur.seq, env: cur.env || null} : null;
   }
@@ -363,7 +367,7 @@ function RideClient(io) {
     return {open, epoch, serverState, gate, spkTurn, playing, queued: q.length, queue: q.map(i => i.kind === 'seg' ? `seg:${i.turn}.${i.seq}` : `${i.kind}:${i.name}`),
             endedTurns: [...endedTurns], dropTurns: [...dropTurns], word: word(), log: log.slice()};
   }
-  return {word, colour, pulse, display, onMessage, onBinary, onOpen, onClose, recognition, sttDown, wake, setGate, noMic, setMuted, resetCue, state, toneStop, nowPlaying,
+  return {word, colour, pulse, display, riderReply, speakingTurn, onMessage, onBinary, onOpen, onClose, recognition, sttDown, wake, setGate, noMic, setMuted, resetCue, state, toneStop, nowPlaying,
           clip,                            // R4-3: a status clip by name (the live fallback says 'reconnecting' once)
           cfg: () => cfg};
 }

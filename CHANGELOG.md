@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.5.0 (2026-12-13)
+
+A minor-version step, not a patch: the orb is redrawn.
+
+### The fluid orb
+- The orb is now a drop with a membrane and particles, drawn by the page from the real sensor path: lean and
+  longitudinal G move the drop, and positive and negative acceleration show on it. The pure module is
+  `static/orb_fluid.js` (`tests/orb_fluid_test.js`); `orb_motion.js` keeps only lean, longitudinal G and the mount angle.
+- Cruise vibration no longer redraws it: a 0.2 s input low-pass and a 0.03-0.07 g fade (a 1 m/s2 rms random shake
+  went from 35.9 to 0.75 drop redraws a second; cost: a 0.5 g brake builds up in about 0.7 s, not 0.2 s). The membrane
+  ring follows a smoothed level and redraws only on a 2 px move (at most 15 redraws a second, was 50).
+- The setup screen's Tap button and the mic-revive Tap are drawn once by the running orb's renderer at rest, so setup
+  matches the live orb. Repainted on visibilitychange and pageshow; no timer, no animation frame.
+- Each minute's summary row in the ride log now carries `orb_draws` and `orb_ring`, so the cruise cost is measured on
+  the ride. The old plain orb design is retired from the docs; the README and manual describe the fluid orb.
+
+### Menu glide
+- The reset and MUTE panel glides up when it opens and down when it closes (transform and opacity).
+
+## 0.4.3 (2026-12-06)
+
+- A reply to the rider's own turn that starts while the page's gate is asleep now opens the gate into speaking, so the
+  end of her reply leaves the usual conversation window. Before, when the window timer had cut him mid-sentence and the
+  server kept and answered his words (`sleep_kept`), the reply played into a sleeping gate and the orb went to sleep the
+  moment she stopped, so the next message needed the wake word again. Notices (no `thinking` frame), MUTE and the hard
+  stop never open it; no wake frame is sent. The page decides once per reply (an UNMUTE or a failed probe mid-reply
+  opens nothing), reports the open as `gate speaking, why reply`, starts no live-voice session for it and sends no VAD
+  edge for a run that began in sleep. The server treats the buffer it streams as no first phrase after a wake (trimmed,
+  never transcribed or kept without speech), so her own echo during the reply and the quiet window never becomes a
+  turn. A clarify or approval line spoken inside the rider's turn opens it too, so his answer is heard. Tests:
+  `tests/page_reply_sleep_test.js`, `tests/test_reply_in_sleep.py`.
+
 ## 0.4.2 (2026-12-01)
 
 ### Interrupting her by voice stops her at once (Hermes engine)

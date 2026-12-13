@@ -27,10 +27,23 @@ const inside = (P, id, anc) => { for (let n = P.els[id]; n; n = n.parentElement)
        [true, true, true, true, true]);
     // Fix G (item 8): the holodeck blue (holodeck-release-sol shell.qml / HoloNode.qml) in both cores, the same gradient
     const G = 'radial-gradient(circle,#e8fdff 0%,#a8f7ff 14%,#7ff0ff 30%,rgba(47,124,140,.6) 48%,rgba(47,124,140,.2) 62%,rgba(0,0,0,0) 71%)';
-    eq('1 G the same holodeck core as the running orb (d-simple), old blue gone', [rule('.sorb .core').includes(G), rule('.d-simple .core').includes(G),
-       /#7ff0ff/.test(rule('.sorb .core')) && /#7ff0ff/.test(rule('.d-simple .core')), /#1d6cff|#0b2f7a|#04123a/.test(HTML)], [true, true, true, false]);
-    eq('1 G listening ring #a8f7ff (was #3a9bff); no box-shadow or blur on the cores', [/border:3px solid #a8f7ff/.test(rule('.d-simple.s-listening .lvl')),
-       /#3a9bff/.test(HTML), /box-shadow|blur\(/.test(rule('.d-simple .core') + rule('.sorb .core'))], [true, false, false]);
+    // 12 Dec 2026, the fluid orb: the running orb's core and ring are drawn on canvases from orb.js's palette table, so
+    // the running side of these two checks reads that table (same holodeck colours: #e8fdff, #a8f7ff, #7ff0ff, 47,124,140)
+    const PAL = require(path.join(__dirname, '..', 'static', 'orb.js')).RIDE_ORB_PALETTES.listening;
+    // 12 Dec 2026 (rider report: the setup orb did not match the running orb): the setup orbs are drawn by the
+    // running orb's own canvas renderer at rest (the round drop, its glass, the membrane ring), not a flat CSS gradient
+    eq('1 G the setup orbs are canvases drawn by the running orb renderer, not the old flat gradient', [rule('.sorb .core').includes(G),
+       [PAL.hot, PAL.mid, PAL.c, PAL.d].join(' '), /<button id="b1" class="sorb"[^>]*><span class="halo"><\/span><span class="core"><canvas id="b1c" class="still"><\/canvas>/.test(HTML),
+       /<button id="rvb" class="sorb"[^>]*><span class="halo"><\/span><span class="core"><canvas id="rvbc" class="still"><\/canvas>/.test(HTML), /#1d6cff|#0b2f7a|#04123a/.test(HTML)],
+       [false, '#e8fdff #a8f7ff 127,240,255 47,124,140', true, true, false]);
+    const still = id => { const c = P.els[id + 'c']; return c && c.ctx2d ? c.ctx2d : null; };
+    const cx = still('b1'), cr = still('rvb');
+    eq('1 G both setup orbs painted at load: the body in the listening palette and the membrane ring', [!!cx && cx.painted.some(p => p.op === 'fill'),
+       !!cx && cx.painted.some(p => /168,247,255/.test(p.style)), !!cr && cr.painted.some(p => p.op === 'fill')], [true, true, true]);
+    eq('1 G the still orb draws no text and starts no timer or animation frame', [!!cx && ((cx.calls.fillText || 0) + (cx.calls.strokeText || 0)),
+       /requestAnimationFrame/.test(String(P.run('rideOrbStill')))], [0, false]);
+    eq('1 G listening ring #a8f7ff (was #3a9bff); no box-shadow or blur on the cores', [PAL.ring,
+       /#3a9bff/.test(HTML), /box-shadow|blur\(/.test(rule('.d-simple.s-listening .core') + rule('.sorb .core'))], ['168,247,255', false, false]);
     eq('1 the orb waiting for a tap pulses (infinite), a disabled orb is dim and still',
        [/animation:[^;}]*infinite/.test(rule('.sorb:enabled .core')), /animation/.test(rule('.sorb .core')),
         /opacity:\.?[0-4]/.test(rule('.sorb:disabled .core')), /animation:none/.test(rule('.sorb:disabled .core'))], [true, false, true, true]);

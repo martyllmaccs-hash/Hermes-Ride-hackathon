@@ -1,12 +1,16 @@
-// P4: the orb's motion physics on synthetic rides (static/orb_motion.js). Prints {checks, failures}.
+// P4: the orb's motion signals on synthetic rides (static/orb_motion.js). Prints {checks, failures}.
 // The "bike" frame is x forward, y left, z up. The phone is mounted with its screen facing the rider, tilted back
 // by `tilt` degrees (0 = upright); samples are generated in the bike frame and turned into the phone frame.
 // A motorcycle is not a car: in a coordinated turn the accelerometer keeps reading along the BIKE's vertical axis,
 // only stronger (g / cos(lean)), so lean cannot come from the accelerometer. It comes from the gyro: the roll rate
 // about forward, held by the turn rate (sin(lean) = v * yaw_rate_about_bike_down / g). These tests pin that.
+// 12 Dec 2026, the fluid orb (build-brief rulings 1, 4 and 7): the module now gives only lean, lon (baseline removed,
+// 0.15 s low-pass) and the mount angle; the fluid drop (orb_fluid.js, tests/orb_fluid_test.js) does the rest. The old
+// frame() checks (squash, shift, shear, the counter-rotating light --mr, bump wobble, load, gain 0-2 scaling) were
+// rewritten to that decision: bumps, load and sideways kicks must now leave lean and lon alone, and the gain is on/off.
 'use strict';
 const path = require('path');
-const {RideOrbMotion, RIDE_ORB_MOTION_KEYS, rideOrbMotionGain} = require(path.join(__dirname, '..', 'static', 'orb_motion.js'));
+const {RideOrbMotion, rideOrbMotionGain} = require(path.join(__dirname, '..', 'static', 'orb_motion.js'));
 
 let checks = 0;
 const failures = [];
@@ -20,11 +24,11 @@ function mount(tilt) {                     // bike frame -> phone frame (x scree
   return v => [dot(xp, v), dot(yp, v), dot(zp, v)];
 }
 // one ride: fn(s) -> {f: specific force in g (bike frame; at rest [0,0,1]), rot: deg/s (bike frame), spd: m/s|null|undefined}
-// 60 Hz samples, one frame() every 50 ms. o.spec: the W3C sign (the vector points up at rest) instead of the iOS one.
+// 60 Hz samples; state() read every 50 ms into `states`. o.spec: the W3C sign (the vector points up at rest).
 function ride(m, secs, fn, o) {
   o = Object.assign({tilt: 30, hz: 60, t0: 0, split: false}, o || {});
-  const P = mount(o.tilt), frames = [], n = Math.round(secs * o.hz);
-  let cur = o.cur || null, nextFrame = o.t0, lastSpd = -Infinity;
+  const P = mount(o.tilt), states = [], n = Math.round(secs * o.hz);
+  let nextRead = o.t0, lastSpd = -Infinity;
   for (let i = 1; i <= n; i++) {
     const s = i / o.hz, t = o.t0 + s * 1000, x = fn(s);
     const f = P(x.f || [0, 0, 1]).map(v => v * G * (o.spec ? 1 : -1));       // iOS: at rest the vector points down
@@ -32,9 +36,9 @@ function ride(m, secs, fn, o) {
     sample.rot = x.rot === null ? null : P(x.rot || [0, 0, 0]);
     if (x.spd !== undefined && t - lastSpd >= 1000) { m.setSpeed(x.spd, t); lastSpd = t; }     // GPS: 1 Hz
     m.feed(sample, t);
-    if (t >= nextFrame) { nextFrame += 50; const v = m.frame(t); frames.push(v); if (v) cur = v; }
+    if (t >= nextRead) { nextRead += 50; states.push(m.state()); }
   }
-  return {frames, cur, writes: frames.filter(Boolean).length, t1: o.t0 + secs * 1000};
+  return {states, cur: m.state(), t1: o.t0 + secs * 1000};
 }
 const rest = () => ({});
 // a coordinated turn at `lean` degrees (+ right) and v m/s: roll in over 1 s, hold. What the phone really senses.
@@ -46,18 +50,20 @@ function turn(lean, v, o) {
             rot: [s < o.rollS ? lean / o.rollS : 0, -om * Math.sin(th * RAD), -om * Math.cos(th * RAD)], spd: o.spd};
   };
 }
-const peak = (frames, k) => frames.filter(Boolean).reduce((a, v) => Math.abs(v[k] - (k === 'sx' || k === 'sy' ? 1 : 0)) > Math.abs(a) ? v[k] - (k === 'sx' || k === 'sy' ? 1 : 0) : a, 0);
+const most = (states, k) => states.reduce((a, s) => Math.abs(s[k]) > Math.abs(a) ? s[k] : a, 0);
+const finite = s => ['lean', 'lon', 'ma', 'n'].every(k => Number.isFinite(s[k]));
 
-// ---- 1. the shape of a frame, and rest is silent
+// ---- 1. the module's surface: lean, lon and the mount angle; nothing else is left to drive the orb
 {
   const m = RideOrbMotion();
-  eq('keys: the custom properties a frame carries', RIDE_ORB_MOTION_KEYS, ['mx', 'my', 'sx', 'sy', 'mk', 'mr', 'ma']);
-  eq('no samples: no frame', m.frame(0), null);
+  eq('fluid orb: state() is lean, lon, ma, n (bump, load, sway gone)', Object.keys(m.state()).sort(), ['lean', 'lon', 'ma', 'n']);
+  eq('fluid orb: no frame() (the drop decides what is drawn), no squash/shear/shift keys exported',
+     [typeof m.frame, 'RIDE_ORB_MOTION_KEYS' in require(path.join(__dirname, '..', 'static', 'orb_motion.js'))], ['undefined', false]);
+  eq('no samples: zero state', m.state(), {lean: 0, lon: 0, ma: 0, n: 0});
   const r = ride(m, 6, rest);
-  ok('rest: at most one frame in 6 s (the deadband: no style write when nothing moves)', r.writes <= 1, r.writes);
-  ok('rest: neutral values', !r.cur || (Math.abs(r.cur.mx) < 0.3 && Math.abs(r.cur.my) < 0.3 && Math.abs(r.cur.sx - 1) < 0.01 && Math.abs(r.cur.mr) < 1), r.cur);
-  const s = m.state();
-  ok('rest: lean, lon, load about 0', Math.abs(s.lean) < 0.5 && Math.abs(s.lon) < 0.02 && Math.abs(s.load) < 0.02, s);
+  const s = r.cur;
+  ok('rest: lean and lon about 0', Math.abs(s.lean) < 0.5 && Math.abs(s.lon) < 0.01 && s.n === 360, s);
+  ok('rest: every reading finite', r.states.every(finite), r.states.find(x => !finite(x)));
 }
 // ---- 2. a steady coordinated turn: accelerometer along bike-down at g/cos(lean), yaw about down, speed known
 for (const [lean, v] of [[30, 20], [-30, 20], [20, 12], [-40, 28]]) {
@@ -66,18 +72,15 @@ for (const [lean, v] of [[30, 20], [-30, 20], [20, 12], [-40, 28]]) {
   const r = ride(m, 6, turn(lean, v), {t0: 3000});
   const s = m.state();
   ok(`turn ${lean} deg at ${v} m/s: lean has the right sign and rough size (got ${s.lean.toFixed(1)})`, Math.abs(s.lean - lean) <= 6, s);
-  ok(`turn ${lean}: the orb's light counter-rotates (mr about ${-lean})`, r.cur && Math.abs(r.cur.mr + lean) <= 7, r.cur);
-  ok(`turn ${lean}: the body shears with it (mk sign of lean)`, r.cur && Math.sign(r.cur.mk) === Math.sign(lean) && Math.abs(r.cur.mk) <= 18, r.cur);   // round 3: shear 0.30 deg per deg, clamp 18 (was 0.18, 10)
-  ok(`turn ${lean}: no sideways throw (there is no lateral G on a leaned bike)`, r.cur && Math.abs(r.cur.mx) < 1, r.cur);
-  ok(`turn ${lean}: the load (|a| above 1 g) presses the orb: flatter, wider`, s.load > 0.04 && r.cur.sy < 1 && r.cur.sx > 1, {load: s.load, cur: r.cur});
+  ok(`turn ${lean}: the turn's extra load (g / cos lean) is not braking or accelerating`, Math.abs(most(r.states, 'lon')) < 0.03, most(r.states, 'lon'));
 }
 {   // the turn holds for a long corner (the turn rate keeps it; a leaky gyro integral alone would fade)
   const m = RideOrbMotion();
   ride(m, 2, rest);
   ride(m, 25, turn(30, 20), {t0: 2000});
   ok('long corner (25 s): lean still about 30', Math.abs(m.state().lean - 30) <= 6, m.state());
-  const r = ride(m, 5, s => ({f: [0, 0, 1], rot: [s < 1 ? -30 : 0, 0, 0], spd: 20}), {t0: 27000});
-  ok('and upright again after the corner', Math.abs(m.state().lean) < 4 && Math.abs(r.cur.mr) < 5, m.state());
+  ride(m, 5, s => ({f: [0, 0, 1], rot: [s < 1 ? -30 : 0, 0, 0], spd: 20}), {t0: 27000});
+  ok('and upright again after the corner', Math.abs(m.state().lean) < 4, m.state());
 }
 // ---- 3. a pure accelerometer roll (gravity turns in the screen plane, the gyro says nothing): not a lean
 {
@@ -85,22 +88,21 @@ for (const [lean, v] of [[30, 20], [-30, 20], [20, 12], [-40, 28]]) {
   ride(m, 3, rest);
   const a = 30 * RAD;
   const r = ride(m, 8, () => ({f: [0, Math.sin(a), Math.cos(a)], rot: [0, 0, 0], spd: 20}), {t0: 3000});
-  ok('accel-only roll of 30 deg, no rotation rate: no lean', Math.abs(m.state().lean) < 3, m.state());
-  ok('accel-only roll: the light does not rotate as a lean', peak(r.frames, 'mr') > -3 && peak(r.frames, 'mr') < 3, peak(r.frames, 'mr'));
+  ok('accel-only roll of 30 deg, no rotation rate: no lean', Math.abs(m.state().lean) < 3 && Math.abs(most(r.states, 'lean')) < 3, m.state());
 }
-{   // a steady lateral G with no rotation (a car's corner): also not a lean
+{   // a steady lateral G with no rotation (a car's corner): also not a lean, and not lon
   const m = RideOrbMotion();
   ride(m, 3, rest);
-  ride(m, 6, () => ({f: [0, 0.5, 1], rot: [0, 0, 0], spd: 20}), {t0: 3000});
-  ok('lateral 0.5 g without rotation: no lean', Math.abs(m.state().lean) < 3, m.state());
+  const r = ride(m, 6, () => ({f: [0, 0.5, 1], rot: [0, 0, 0], spd: 20}), {t0: 3000});
+  ok('lateral 0.5 g without rotation: no lean, no lon', Math.abs(m.state().lean) < 3 && Math.abs(most(r.states, 'lon')) < 0.03, m.state());
 }
 // ---- 4. no speed (GPS off): the roll rate alone, leaking back to upright
 {
   const m = RideOrbMotion();
   ride(m, 2, rest);
-  const r = ride(m, 1.5, turn(30, 20, {spd: undefined}), {t0: 2000});
-  ok('no GPS: the roll-in shows at once (gyro)', m.state().lean > 20 && r.cur.mr < -15, m.state());
-  ride(m, 40, s => ({f: [0, 0, 1 / Math.cos(30 * RAD)], rot: [0, 0, 0]}), {t0: 3500, cur: r.cur});
+  ride(m, 1.5, turn(30, 20, {spd: undefined}), {t0: 2000});
+  ok('no GPS: the roll-in shows at once (gyro)', m.state().lean > 20, m.state());
+  ride(m, 40, s => ({f: [0, 0, 1 / Math.cos(30 * RAD)], rot: [0, 0, 0]}), {t0: 3500});
   ok('no GPS: it leaks back to upright (drift never sticks)', Math.abs(m.state().lean) < 3, m.state());
   const m2 = RideOrbMotion();
   ride(m2, 2, rest);
@@ -118,152 +120,114 @@ for (const [lean, v] of [[30, 20], [-30, 20], [20, 12], [-40, 28]]) {
   ride(m, 30, s => ({f: [0, 0, 1 / Math.cos(30 * RAD)], rot: turn(30, 20)(s).rot}), {t0: 2000});
   ok('stale speed: the lean leaks away', Math.abs(m.state().lean) < 6, m.state());
 }
-// ---- 5. braking squashes and pushes the orb forward (up the screen); accelerating stretches and pulls it back
+// ---- 5. braking reads negative lon, accelerating positive, in g, the slow baseline removed, low-passed 0.15 s
 {
   const m = RideOrbMotion();
   ride(m, 3, rest);
   const r = ride(m, 2, () => ({f: [-0.5, 0, 1]}), {t0: 3000});
-  ok('brake 0.5 g: lon about -0.5', Math.abs(m.state().lon + 0.5) < 0.12, m.state());
-  ok('brake: squashed (sy < 1, sx > 1)', r.cur.sy < 0.96 && r.cur.sx > 1.02, r.cur);
-  ok('brake: pushed up the screen (forward)', r.cur.my < -1.5 && Math.abs(r.cur.mx) < 0.5, r.cur);
-  ok('brake: 20 Hz at most', r.writes <= 41, r.writes);
+  ok(`brake 0.5 g: lon about -0.5 (got ${m.state().lon.toFixed(3)}; after 2 s the 30 s baseline and the slow up axis take about 0.06)`, Math.abs(m.state().lon + 0.5) < 0.08, m.state());
+  ok('brake: lon never overshoots (no spring left here: the drop has its own)', most(r.states, 'lon') >= -0.5 - 1e-9, most(r.states, 'lon'));
+  const at = k => r.states[k].lon;                 // states every 50 ms: index 3 = about 167 ms in (the 0.15 s low-pass)
+  ok(`brake: the 0.15 s low-pass (about 63 % after 150 ms: ${at(3).toFixed(3)} at 167 ms)`, at(3) < -0.29 && at(3) > -0.36, r.states.slice(0, 5).map(x => +x.lon.toFixed(3)));
+  ok('brake: no lean from braking', Math.abs(m.state().lean) < 0.5, m.state());
   const back = ride(m, 3, rest, {t0: 5000});
-  // round 3: the 30 s baseline moved 0.03 g during the 2 s brake, which at full scale 0.35 g leaves my 2.65 % and sy 1.036 for a
-  // while (was my < 0.6, sy within 0.02 at full scale 0.7 g)
-  ok('brake released: back near neutral (my within 3 %, sy within 0.05)', Math.abs(back.cur.sy - 1) < 0.05 && Math.abs(back.cur.my) < 3, back.cur);
+  // the 30 s baseline moved during the 2 s brake: after release lon shows that residue for a while, about +0.03 g,
+  // inside the drop's 0.02 to 0.06 g fade (ruling 6: the faint bulge it leaves is a feature, no extra suppression)
+  ok(`brake released: lon back near 0, the baseline residue under 0.06 g (got ${back.cur.lon.toFixed(3)})`, back.cur.lon > 0 && back.cur.lon < 0.06, back.cur);
   const m2 = RideOrbMotion();
   ride(m2, 3, rest);
-  const a = ride(m2, 2, () => ({f: [0.4, 0, 1]}), {t0: 3000});
-  ok('accelerate 0.4 g: stretched (sy > 1, sx < 1), pulled back (down the screen)', a.cur.sy > 1.03 && a.cur.sx < 0.99 && a.cur.my > 1.2, a.cur);
+  ride(m2, 2, () => ({f: [0.4, 0, 1]}), {t0: 3000});
+  ok(`accelerate 0.4 g: lon about +0.4 (got ${m2.state().lon.toFixed(3)})`, Math.abs(m2.state().lon - 0.4) < 0.07, m2.state());
   // an upright phone (forward is into the screen) and a flat one (forward is the top edge) behave the same way
   for (const tilt of [0, 85]) {
     const q = RideOrbMotion();
     ride(q, 3, rest, {tilt});
-    const b = ride(q, 2, () => ({f: [-0.5, 0, 1]}), {tilt, t0: 3000});
-    ok(`brake with the phone tilted back ${tilt} deg: squashed and pushed up`, b.cur.sy < 0.96 && b.cur.my < -1.5, b.cur);
+    ride(q, 2, () => ({f: [-0.5, 0, 1]}), {tilt, t0: 3000});
+    ok(`brake with the phone tilted back ${tilt} deg: lon about -0.5`, Math.abs(q.state().lon + 0.5) < 0.08, q.state());
   }
+  const lin = g => { const q = RideOrbMotion(); ride(q, 3, rest); ride(q, 1.5, () => ({f: [g, 0, 1]}), {t0: 3000}); return q.state().lon; };
+  const l3 = lin(-0.3), l6 = lin(-0.6), l10 = lin(-1.0);
+  ok(`lon is linear in g (the drop's tail is linear in lon): 0.3 / 0.6 / 1.0 g -> ${[l3, l6, l10].map(x => x.toFixed(3))}`,
+     Math.abs(l6 / l3 - 2) < 0.02 && Math.abs(l10 / l3 - 10 / 3) < 0.03, [l3, l6, l10]);
 }
-// ---- 6. a bump kicks a wobble that settles in under a second
+// ---- 6. bumps, load and sideways kicks no longer move anything (ruling 7: no vertical displacement from bumps or load)
 {
   const m = RideOrbMotion();
   ride(m, 3, rest);
-  const hit = ride(m, 0.4, s => ({f: [0, 0, s < 0.07 ? 2 : 1]}), {t0: 3000});
-  ok('bump (1 g for 70 ms): the orb moves', Math.abs(peak(hit.frames, 'my')) > 1.5 && Math.abs(peak(hit.frames, 'sy')) > 0.02, [peak(hit.frames, 'my'), peak(hit.frames, 'sy')]);
-  const tail = ride(m, 0.6, rest, {t0: 3400});
-  const late = ride(m, 1.5, rest, {t0: 4000, cur: tail.cur || hit.cur});
-  ok('bump: settled 1 s after the hit (no more frames)', late.writes === 0, late.writes);
-  ok('bump: settles at neutral', Math.abs(late.cur.my) < 0.5 && Math.abs(late.cur.sy - 1) < 0.01, late.cur);
-  const dirs = hit.frames.filter(Boolean).map(v => Math.sign(Math.round(v.my)));
-  ok('bump: it wobbles (down, then back up past neutral)', dirs.includes(1) && [...hit.frames, ...tail.frames].filter(Boolean).some(v => v.my < -0.3), dirs);
+  const hit = ride(m, 1.5, s => ({f: [0, 0, s < 0.07 ? 2 : 1]}), {t0: 3000});
+  ok('bump (1 g for 70 ms): lon and lean stay about 0', Math.abs(most(hit.states, 'lon')) < 0.02 && Math.abs(most(hit.states, 'lean')) < 0.5, [most(hit.states, 'lon'), most(hit.states, 'lean')]);
+  const vib = ride(m, 4, s => ({f: [0, 0, 1 + 0.1 * Math.sin(2 * Math.PI * 25 * s)]}), {t0: 4500, hz: 100});
+  ok('engine vibration (0.1 g at 25 Hz, vertical): lon stays about 0', Math.abs(most(vib.states, 'lon')) < 0.02, most(vib.states, 'lon'));
+  const dip = ride(m, 2, () => ({f: [0, 0, 1.4]}), {t0: 8500});
+  ok('a dip (1.4 g load for 2 s): lon stays about 0', Math.abs(most(dip.states, 'lon')) < 0.03, most(dip.states, 'lon'));
+  const kick = ride(m, 1, s => ({f: [0, s < 0.1 ? 0.6 : 0, 1], rot: [0, 0, 0]}), {t0: 10500});
+  ok('a sideways kick (0.6 g for 100 ms, no rotation): lon and lean stay about 0', Math.abs(most(kick.states, 'lon')) < 0.03 && Math.abs(most(kick.states, 'lean')) < 0.5, kick.cur);
 }
-{   // engine vibration (0.1 g at 25 Hz) is not a bump
-  const m = RideOrbMotion();
-  ride(m, 3, rest);
-  const r = ride(m, 4, s => ({f: [0, 0, 1 + 0.1 * Math.sin(2 * Math.PI * 25 * s)]}), {t0: 3000, hz: 100});
-  ok('vibration 0.1 g at 25 Hz: hardly a frame, hardly a move', r.writes <= 4 && Math.abs(peak(r.frames, 'my')) < 0.6, [r.writes, peak(r.frames, 'my')]);
-}
-// ---- 7. the gain setting, and the clamps
+// ---- 7. the gain setting (ruling 4): 0 = off, any other value = on (1); reduced motion = off
 {
-  eq('gain: default 1, clamp 0 to 2, junk 1', [rideOrbMotionGain({}), rideOrbMotionGain({orb_motion: 0}), rideOrbMotionGain({orb_motion: 5}), rideOrbMotionGain({orb_motion: -1}),
-     rideOrbMotionGain({orb_motion: 'x'}), rideOrbMotionGain(null), rideOrbMotionGain({orb_motion: '1.5'})], [1, 0, 2, 0, 1, 1, 1.5]);
+  eq('gain: default 1, 0 off, every other value 1 (no scaling): 5, -1, junk, null, 1.5, 2, "0"',
+     [rideOrbMotionGain({}), rideOrbMotionGain({orb_motion: 0}), rideOrbMotionGain({orb_motion: 5}), rideOrbMotionGain({orb_motion: -1}),
+      rideOrbMotionGain({orb_motion: 'x'}), rideOrbMotionGain(null), rideOrbMotionGain({orb_motion: '1.5'}), rideOrbMotionGain({orb_motion: 2}),
+      rideOrbMotionGain({orb_motion: '0'})], [1, 0, 1, 1, 1, 1, 1, 1, 0]);
   eq('gain: prefers-reduced-motion means 0', [rideOrbMotionGain({orb_motion: 2}, true), rideOrbMotionGain({}, true)], [0, 0]);
   const off = RideOrbMotion({gain: 0});
-  const r0 = ride(off, 3, turn(30, 20));
-  eq('gain 0: never a frame', [r0.writes, off.frame(99999)], [0, null]);
+  ride(off, 3, turn(30, 20));
+  eq('gain 0: no sample taken, nothing moves', off.state(), {lean: 0, lon: 0, ma: 0, n: 0});
   const brake = () => ({f: [-0.3, 0, 1]});
-  const size = g => { const m = RideOrbMotion({gain: g}); ride(m, 3, rest); return ride(m, 2, brake, {t0: 3000}).cur; };
-  const a = size(1), b = size(2), c = size(0.5);
-  ok('gain 2 moves more than 1, 0.5 less', b.my < a.my && a.my < c.my && b.sy < a.sy && a.sy < c.sy, [c, a, b]);
-  const m = RideOrbMotion({gain: 2});
+  const lonAt = g => { const m = RideOrbMotion({gain: g}); ride(m, 3, rest); ride(m, 2, brake, {t0: 3000}); return [m.gain(), +m.state().lon.toFixed(6)]; };
+  const a = lonAt(1), b = lonAt(2), c = lonAt(0.5);
+  eq('gain 2 and 0.5 are just "on": the same lon as 1 (the drop is full at 1 g)', [b, c], [a, a]);
+  const m = RideOrbMotion();
   ride(m, 2, rest);
-  const wild = ride(m, 3, s => ({f: [5 * Math.sin(9 * s), 4 * Math.cos(7 * s), 1 + 6 * Math.sin(40 * s)], rot: [900 * Math.sin(3 * s), 500, -700], spd: 60}), {t0: 2000});
-  const bad = wild.frames.filter(Boolean).filter(v => !(RIDE_ORB_MOTION_KEYS.every(k => Number.isFinite(v[k])) && Math.abs(v.mx) <= 16 && Math.abs(v.my) <= 24 && v.sx >= 0.65 && v.sx <= 1.35 &&
-    v.sy >= 0.65 && v.sy <= 1.35 && Math.abs(v.mk) <= 18 && Math.abs(v.mr) <= 45));   // round 3 clamps (were 10, 10, 0.8-1.2, 10)
-  ok('absurd input at gain 2: every value finite and inside the clamps', wild.writes > 0 && bad.length === 0, bad[0]);
   m.setGain(0);
-  eq('setGain(0) later: silent', ride(m, 1, brake, {t0: 5000}).writes, 0);
+  const before = m.state().n;
+  ride(m, 1, brake, {t0: 2000});
+  eq('setGain(0) later: samples ignored', [m.gain(), m.state().n], [0, before]);
+  m.setGain(2);
+  eq('setGain(2): on (1)', m.gain(), 1);
+  const w = RideOrbMotion();
+  ride(w, 2, rest);
+  const wild = ride(w, 3, s => ({f: [5 * Math.sin(9 * s), 4 * Math.cos(7 * s), 1 + 6 * Math.sin(40 * s)], rot: [900 * Math.sin(3 * s), 500, -700], spd: 60}), {t0: 2000});
+  ok('absurd input: every reading finite, lean within 70 deg, lon within 3 g', wild.states.every(s => finite(s) && Math.abs(s.lean) <= 70 && Math.abs(s.lon) <= 3), wild.states.find(s => !finite(s)));
 }
 // ---- 8. conventions and robustness
 {
-  const run = o => { const m = RideOrbMotion(o.opts); ride(m, 3, rest, o); const r = ride(m, 2, s => (s < 1 ? {f: [-0.5, 0, 1]} : turn(25, 20)(s - 1)), Object.assign({t0: 3000}, o)); return r.cur; };
+  const run = o => { const m = RideOrbMotion(o.opts); ride(m, 3, rest, o); ride(m, 2, s => (s < 1 ? {f: [-0.5, 0, 1]} : turn(25, 20)(s - 1)), Object.assign({t0: 3000}, o)); return m.state(); };
   const ios = run({});
-  const near = (a, b) => !!a && !!b && RIDE_ORB_MOTION_KEYS.every(k => Math.abs(a[k] - b[k]) <= (k === 'sx' || k === 'sy' ? 0.01 : 0.6));
-  ok('the iOS run itself: leaning right after the brake', ios && ios.mr < -15, ios);
-  ok('W3C sign convention (vector up at rest, gdown: false): the same orb', near(run({spec: true, opts: {gdown: false}}), ios), ios);
-  ok('gravity and linear acceleration split by the OS: the same orb (only their sum is used)', near(run({split: true}), ios), ios);
+  const near = (a, b) => Math.abs(a.lean - b.lean) < 0.5 && Math.abs(a.lon - b.lon) < 0.01 && Math.abs(a.ma - b.ma) < 1;
+  ok('the iOS run itself: leaning right after the brake', ios.lean > 15, ios);
+  ok('W3C sign convention (vector up at rest, gdown: false): the same readings', near(run({spec: true, opts: {gdown: false}}), ios), ios);
+  ok('gravity and linear acceleration split by the OS: the same readings (only their sum is used)', near(run({split: true}), ios), ios);
   // the telemetry calibration's forward axis is used when it agrees with the mount (its sign is not trusted)
   const P = mount(30);
-  const withCal = fwd => { const m = RideOrbMotion(); m.setCal({down: P([0, 0, -1]), forward: P(fwd), sign: 1}); ride(m, 3, rest); return ride(m, 2, () => ({f: [-0.5, 0, 1]}), {t0: 3000}).cur; };
+  const withCal = fwd => { const m = RideOrbMotion(); m.setCal({down: P([0, 0, -1]), forward: P(fwd), sign: 1}); ride(m, 3, rest); ride(m, 2, () => ({f: [-0.5, 0, 1]}), {t0: 3000}); return m.state(); };
   const c1 = withCal([1, 0, 0]), c2 = withCal([-1, 0, 0]), c3 = withCal([0, 1, 0]);
-  ok('cal.forward (either sign) gives the same brake as the mount guess', c1.sy < 0.96 && c1.my < -1.5 && JSON.stringify(c1) === JSON.stringify(c2), [c1, c2]);
-  ok('a cal.forward far from the mount axis (sideways) is ignored', c3.sy < 0.96 && c3.my < -1.5, c3);
+  ok('cal.forward (either sign) gives the same brake as the mount guess', c1.lon < -0.42 && JSON.stringify(c1) === JSON.stringify(c2), [c1, c2]);
+  ok('a cal.forward far from the mount axis (sideways) is ignored', c3.lon < -0.42, c3);
   const m = RideOrbMotion();
   m.setCal(null); m.setCal({down: [0, 0, 0], forward: null});
   ride(m, 1, rest);
-  ok('junk calibration: no crash', m.frame(1001) === null || typeof m.frame(1001) === 'object', 0);
+  ok('junk calibration: no crash, finite', finite(m.state()), m.state());
 }
 {   // landscape (device turned 90 deg counter-clockwise: its +x is up, tilted back 30): fed in the phone frame
   const b = 30 * RAD, up = [Math.cos(b), 0, Math.sin(b)], fwd = [Math.sin(b), 0, -Math.cos(b)];
-  const feed = (m, secs, t0, lonG) => { let cur = null;
-    for (let i = 1; i <= secs * 60; i++) { const t = t0 + i * 1000 / 60;
-      m.feed({g: up.map(v => -G * v), la: fwd.map(v => -G * lonG * v), rot: [0, 0, 0]}, t);
-      if (i % 3 === 0) cur = m.frame(t) || cur; }
-    return cur; };
+  const feed = (m, secs, t0, lonG) => { for (let i = 1; i <= secs * 60; i++) m.feed({g: up.map(v => -G * v), la: fwd.map(v => -G * lonG * v), rot: [0, 0, 0]}, t0 + i * 1000 / 60); return m.state(); };
   const m = RideOrbMotion({screenAngle: 90});        // the page rotated with the screen
   feed(m, 3, 0, 0);
   const br = feed(m, 2, 3000, -0.5);
-  ok('landscape (screen angle 90): brake squashes and pushes up the rotated screen', br && br.sy < 0.96 && br.my < -1.5 && Math.abs(br.mx) < 0.6 && Math.abs(br.ma) < 2, br);
+  ok('landscape (screen angle 90): the brake reads as braking, the up axis is the rotated screen\'s', br.lon < -0.42 && Math.abs(br.ma) < 2, br);
   const p = RideOrbMotion();                         // the same pose, but the page did not rotate (orientation lock)
   feed(p, 3, 0, 0);
   const lk = feed(p, 2, 3000, -0.5);
-  ok('landscape with a locked page: the orb\'s up axis turns 90 deg (ma), the brake push follows it (mx)', lk && Math.abs(Math.abs(lk.ma) - 90) < 3 && Math.abs(lk.mx) > 1.5 && Math.abs(lk.my) < 0.6, lk);
+  ok('landscape with a locked page: the orb\'s up axis turns 90 deg (ma; the tail follows it), the brake still reads', Math.abs(Math.abs(lk.ma) - 90) < 3 && lk.lon < -0.42, lk);
 }
 {   // gaps and junk samples
   const m = RideOrbMotion();
   ride(m, 2, rest);
   m.feed(null, 2100); m.feed({}, 2110); m.feed({g: [NaN, 0, 0], la: [0, 0, 0]}, 2120);
   const r = ride(m, 1, () => ({f: [-0.4, 0, 1]}), {t0: 60000});       // a 58 s gap (the page was in the background)
-  ok('junk samples and a long gap: finite, sane', r.cur && RIDE_ORB_MOTION_KEYS.every(k => Number.isFinite(r.cur[k])) && r.cur.sy < 1, r.cur);
+  ok('junk samples and a long gap: finite, sane', r.states.every(finite) && r.cur.lon < -0.3, r.cur);
   m.reset();
-  eq('reset: no frame until samples come', m.frame(61000), null);
-}
-// ---- 9. round 3 (rider feedback: "make it move more"): real rides peak near 0.2 g braking and 0.3-0.4 g accelerating, so the
-// full-scale input is 0.35 g (was 0.7) and the shift / squash ranges are about 2.5x. Measured on these synthetic rides
-// (new code; old code in brackets): 0.3 g brake my -12.57 % (-2.39), sx/sy 1.454 (1.088); 0.3 g accelerate my +12.57 %, sx/sy 0.745
-// (0.935); 0.2 g bump for 150 ms peak my 1.92 % (0.86). L saturates at 0.35 g, so a longitudinal push alone tops out at 16 %.
-{
-  const steady = lonG => { const m = RideOrbMotion(); ride(m, 3, rest); return ride(m, 1.5, () => ({f: [lonG, 0, 1]}), {t0: 3000}).cur; };
-  const b = steady(-0.3), a = steady(0.3);
-  ok(`steady 0.3 g brake: pushed up at least 12 % of the diameter (got ${b && b.my})`, b && b.my <= -12, b);
-  ok(`steady 0.3 g brake: squash sx/sy at least 1.35 (got ${b && (b.sx / b.sy).toFixed(3)})`, b && b.sx / b.sy >= 1.35, b);
-  ok(`steady 0.3 g accelerate: pulled back at least 12 % (got ${a && a.my})`, a && a.my >= 12, a);
-  ok(`steady 0.3 g accelerate: stretch sx/sy at most 0.78 (got ${a && (a.sx / a.sy).toFixed(3)})`, a && a.sx / a.sy <= 0.78, a);
-  const m = RideOrbMotion();
-  ride(m, 3, rest);
-  const hit = ride(m, 0.6, s => ({f: [0, 0, s < 0.15 ? 1.2 : 1]}), {t0: 3000});
-  ok(`bump of 0.2 g for 150 ms: peak shift at least 1.5 % (got ${peak(hit.frames, 'my')})`, Math.abs(peak(hit.frames, 'my')) >= 1.5, peak(hit.frames, 'my'));
-  const late = ride(m, 1.5, rest, {t0: 4600, cur: ride(m, 1, rest, {t0: 3600, cur: hit.cur}).cur});
-  ok('the 0.2 g bump: settled 1.6 s after the hit (no more frames)', late.writes === 0, late.writes);
-  // the clamps at 1 g and gain 2: shift 16 / 24 %, scale 0.65 to 1.35, shear 18 deg
-  const inside = v => RIDE_ORB_MOTION_KEYS.every(k => Number.isFinite(v[k])) && Math.abs(v.mx) <= 16 && Math.abs(v.my) <= 24 && v.sx >= 0.65 && v.sx <= 1.35 &&
-    v.sy >= 0.65 && v.sy <= 1.35 && Math.abs(v.mk) <= 18 && Math.abs(v.mr) <= 45;
-  for (const f of [[-1, 0, 1], [1, 0, 1], [0, 1, 1], [0, 0, 2]]) {
-    const q = RideOrbMotion({gain: 2});
-    ride(q, 3, rest);
-    const r = ride(q, 2, s => ({f: s < 1 ? f : [0, 0, 1], rot: [0, 0, 0]}), {t0: 3000});
-    const bad = r.frames.filter(Boolean).filter(v => !inside(v));
-    ok(`1 g along [${f}] at gain 2: every frame inside the clamps (mx 16, my 24, scale 0.65-1.35, mk 18)`, r.writes > 0 && bad.length === 0, bad[0]);
-  }
-  const hard = RideOrbMotion({gain: 2});
-  ride(hard, 3, rest);
-  const hb = ride(hard, 1.5, () => ({f: [-1, 0, 1]}), {t0: 3000}).cur;
-  ok(`1 g brake at gain 2 goes past the old range (my beyond -10: got ${hb && hb.my}; sy below 0.8: got ${hb && hb.sy})`, hb && hb.my < -10 && hb.my >= -24 && hb.sy < 0.8 && hb.sy >= 0.65, hb);
-  // the deadband and gain 0 are untouched
-  const still = RideOrbMotion();
-  ride(still, 3, rest);
-  eq('at rest: nothing written after the first 3 s (deadband)', ride(still, 5, rest, {t0: 3000}).writes, 0);
-  const off = RideOrbMotion({gain: 0});
-  ride(off, 3, rest);
-  eq('gain 0: a 0.3 g brake and a bump write nothing', ride(off, 3, s => ({f: [-0.3, 0, s < 0.2 ? 1.5 : 1]}), {t0: 3000}).writes, 0);
+  eq('reset: zero state until samples come', m.state(), {lean: 0, lon: 0, ma: 0, n: 0});
 }
 console.log(JSON.stringify({checks, failures}));

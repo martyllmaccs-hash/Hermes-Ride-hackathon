@@ -1247,6 +1247,11 @@ class RideCore:
         the session's epoch), so a late final after a wake miss, a probe timeout or the window's end can never
         become a turn without the wake check."""
         old, self.gate = self.gate, s
+        if old in (None, 'sleep') and s == 'speaking':
+            # 0.4.3 reply in sleep: the page opened its gate for her reply to the rider's turn, with no wake. Nothing
+            # streamed now is a first phrase after a wake: mark the epoch's first phrase as done, so this buffer is
+            # trimmed, never transcribed without speech and never kept at the window's sleep (her echo is no turn)
+            self.wh_first.add((self.conn, self.gate_epoch))
         if s == 'sleep' and old != 'sleep':
             self.gate_epoch += 1
             self.stt_pending = []
@@ -2509,8 +2514,9 @@ def make_app(core, key):
     app.router.add_get('/', static('index.html', 'text/html; charset=utf-8'))
     app.router.add_get('/worklet.js', static('worklet.js', 'text/javascript'))
     # WP6: gesture.js (WP4) and orb.js (WP5) were missing here, so a real page got 404 and its script stopped
+    # 12 Dec 2026: orb_fluid.js (the fluid orb's drop) too; tests/test_protocol.py checks every page script is served
     for js in ('client_state.js', 'gate.js', 'wake.js', 'stt.js', 'telemetry.js', 'kws_worker.js', 'gesture.js', 'orb.js',
-               'reset.js', 'orb_motion.js', 'live.js'):
+               'reset.js', 'orb_motion.js', 'orb_fluid.js', 'live.js'):
         app.router.add_get('/' + js, static(js, 'text/javascript'))
     app.router.add_get(r'/{dir:cues|clips|vendor}/{name}', asset)
     app.router.add_get('/silence.mp3', static('silence.mp3', 'audio/mpeg'))

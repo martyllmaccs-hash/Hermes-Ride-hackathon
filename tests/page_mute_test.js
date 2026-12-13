@@ -80,8 +80,11 @@ const bin = (turn, seq) => { const b = new ArrayBuffer(10), v = new DataView(b);
        ['88vw', '88vw', '72px', '72px', 'content-box', 'content-box', '19px', '19px', true]);
     eq('1 css: the UNMUTE state looks different (cyan #a8f7ff text and border)', [on.color, on['border-color']], ['#a8f7ff', '#a8f7ff']);
     const muted = [...html.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(m => /\.s-muted\b/.test(m[1]));
+    // 12 Dec 2026, the fluid orb: the ring is a canvas now; the CSS shows it in muted and orb.js strokes it once in #555, 2 px
+    const orbSrc = fs.readFileSync(path.join(__dirname, '..', 'static', 'orb.js'), 'utf8');
     eq('1 css: the muted orb is a thin static grey ring (#555, no animation)',
-       [muted.length > 0, muted.some(m => /\.lvl/.test(m[1]) && /border:\s*[12]px solid #555/.test(m[2])), muted.some(m => /animation/.test(m[2]))], [true, true, false]);
+       [muted.length > 0, muted.some(m => /\.lvl/.test(m[1]) && /opacity:1/.test(m[2])) && /muted: \{ring: '85,85,85'\}/.test(orbSrc) && /lineWidth = 2 \//.test(orbSrc),
+        muted.some(m => /animation/.test(m[2]))], [true, true, false]);
     eq('1 the comments no longer say there is no mute', /There is no mute/.test(html), false);
   }
   {   // 1b. the cue files: the page preloads and plays the defaults when the server's cue map has no mute / unmute

@@ -11,52 +11,45 @@
 <style>
 html,body{margin:0;height:100%;background:#000;color:#333;font-family:-apple-system,system-ui,sans-serif;overflow:hidden;-webkit-user-select:none;user-select:none;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
 /* WP5 (D1): the orb (orb.js). #orb is centred, at most 3/4 of the screen width (and of the height in landscape); the
-   ring (#orbl) shows the mic level in listening, the core (#orbc) the state. Design d-simple; state classes s-<state>.
-   Only opacity and transform animate (compositor work, no layout or paint per frame); sleep and muted animate nothing.
+   membrane ring (#orbl) shows the mic level, the core (#orbc) the state. Design d-simple; state classes s-<state>.
+   Only opacity and transform animate in CSS (compositor work); sleep and muted animate nothing.
    Fix G (item 8): the Holodeck blue (holodeck-release-sol renderer): #e8fdff hot core, #a8f7ff rim, #7ff0ff cyan, #2f7c8c
-   deep, on black; the low-alpha outer bands of the gradient are the glow (no animated blur).
-   P4: the orb moves with the motorcycle. #orbm wraps everything; orb_motion.js's frame is written on it as custom
-   properties (--mx --my shift in % of the diameter, --sx --sy squash/stretch, --mk shear, --mr the light's rotation,
-   --ma the mount's up axis), at most 20 times a second and never asleep; the 100 ms transitions do the smoothing.
-   P4 look (d-simple; with d-plain added it is the flat orb as it was): a halo behind, slow light drifting inside the core (.flow,
-   it sloshes at half the body's shift again), and a glass shell (.gyro: sky highlight above, rim light below) that
-   turns by --mr so it stays under the real sky when the bike leans. All static paint, moved by transform only. */
+   deep, on black. 12 Dec 2026, the fluid orb (orb_fluid.js): the body is a viscous drop drawn on a canvas (#orbb)
+   inside the breathing core, the ring a membrane with particles drawn on a canvas behind it (#orbl); both are painted
+   by orb.js only when the drop moves (the colours live in orb.js's palette table). Each canvas is 110 % x 290 % of
+   the orb box, centred on it, so the 1 g tail (2.38 R) fits. #orbm wraps everything: it turns by the mount angle
+   (--ma) and slides left/right by the lean (--mx, % of the diameter; the only displacement), never asleep; the 100 ms
+   transition smooths the writes. The halo behind and the slow light drifting inside the core (.flow, shrunk to stay
+   inside the 1 g bulb) are static paint. */
 #orb{position:fixed;left:50%;top:50%;width:min(75vw,75vh);height:min(75vw,75vh);transform:translate(-50%,-50%);pointer-events:none}
-#orbm{position:absolute;inset:0;transform:translate(calc(var(--mx,0)*1%),calc(var(--my,0)*1%)) rotate(calc(var(--ma,0)*1deg)) skewX(calc(var(--mk,0)*1deg)) scale(var(--sx,1),var(--sy,1));transition:transform 100ms linear}
-#orb .core,#orb .lvl{position:absolute;inset:0;border-radius:50%;box-sizing:border-box}
+#orbm{position:absolute;inset:0;transform:rotate(calc(var(--ma,0)*1deg)) translateX(calc(var(--mx,0)*1%));transition:transform 100ms linear}
+#orb .core{position:absolute;inset:0}
+.orb canvas{position:absolute;left:-5%;top:-95%;width:110%;height:290%}
 .orb .core{opacity:0;transition:opacity .6s ease}
-.orb .lvl{opacity:0;transform:scale(.6);transition:opacity .6s ease}
-.orb .halo,.orb .flow,.orb .gyro{position:absolute;border-radius:50%;opacity:0;transition:opacity .6s ease}
+.orb .lvl{opacity:0;transition:opacity .6s ease}
+.orb .halo,.orb .flow{position:absolute;border-radius:50%;opacity:0;transition:opacity .6s ease}
 .orb .halo{inset:-16%;background:radial-gradient(circle,rgba(127,240,255,.2) 0%,rgba(47,124,140,.16) 38%,rgba(47,124,140,.05) 56%,rgba(0,0,0,0) 70%)}
-.orb .flow{inset:14%;transform:translate(calc(var(--mx,0)*.7%),calc(var(--my,0)*.7%));transition:opacity .6s ease,transform 160ms linear}
-.orb .flow::before{content:"";position:absolute;inset:0;border-radius:50%;background:radial-gradient(circle at 30% 34%,rgba(232,253,255,.5) 0%,rgba(232,253,255,0) 30%),radial-gradient(circle at 70% 60%,rgba(60,150,255,.42) 0%,rgba(60,150,255,0) 34%),radial-gradient(circle at 58% 24%,rgba(127,240,255,.3) 0%,rgba(127,240,255,0) 26%),radial-gradient(circle at 36% 72%,rgba(120,255,230,.26) 0%,rgba(120,255,230,0) 28%)}
-.orb .gyro{inset:15%;transform:rotate(calc(var(--mr,0)*1deg));transition:opacity .6s ease,transform 120ms linear;background:radial-gradient(ellipse 40% 22% at 50% 15%,rgba(255,255,255,.85) 0%,rgba(255,255,255,.25) 55%,rgba(255,255,255,0) 100%),radial-gradient(ellipse 60% 30% at 50% 97%,rgba(127,240,255,.5) 0%,rgba(127,240,255,0) 100%);box-shadow:inset 0 0 0 1px rgba(232,253,255,.22),inset 0 -14px 22px -12px rgba(168,247,255,.7),inset 0 16px 26px -16px rgba(255,255,255,.8)}
-.d-plain .halo,.d-plain .flow,.d-plain .gyro{display:none}
-.orb.d-simple.d-plain .lvl{box-shadow:none}
-.d-simple .core{background:radial-gradient(circle,#e8fdff 0%,#a8f7ff 14%,#7ff0ff 30%,rgba(47,124,140,.6) 48%,rgba(47,124,140,.2) 62%,rgba(0,0,0,0) 71%)}
+.orb .flow{inset:21%}
+.sorb .flow{position:absolute;inset:21%;border-radius:50%;pointer-events:none}
+.orb .flow::before,.sorb .flow::before{content:"";position:absolute;inset:0;border-radius:50%;background:radial-gradient(circle at 30% 34%,rgba(232,253,255,.5) 0%,rgba(232,253,255,0) 30%),radial-gradient(circle at 70% 60%,rgba(60,150,255,.42) 0%,rgba(60,150,255,0) 34%),radial-gradient(circle at 58% 24%,rgba(127,240,255,.3) 0%,rgba(127,240,255,0) 26%),radial-gradient(circle at 36% 72%,rgba(120,255,230,.26) 0%,rgba(120,255,230,0) 28%)}
 .d-simple.s-listening .core{opacity:1;animation:orb-alive 3.2s ease-in-out infinite}
-.d-simple.s-listening .lvl{opacity:1;border:3px solid #a8f7ff;transition:transform 60ms linear}
-.d-simple.s-thinking .core{opacity:1;background:radial-gradient(circle,#fff 0%,#e8f2ff 30%,#7fa8ff 52%,rgba(0,0,0,0) 71%);animation:orb-swell 1s ease-out both,orb-breath 4.8s ease-in-out 1s infinite}
+.d-simple.s-thinking .core{opacity:1;animation:orb-swell 1s ease-out both,orb-breath 4.8s ease-in-out 1s infinite}
 .d-simple.s-thinking.beat-a .core{animation:orb-beat-a 4.8s ease-in-out infinite}
 .d-simple.s-thinking.beat-b .core{animation:orb-beat-b 4.8s ease-in-out infinite}
-.d-simple.s-speaking .core{opacity:1;animation:orb-env 1.7s linear infinite;background:radial-gradient(circle,#ffe8f7 0%,#ffa8e2 14%,#ff80d4 30%,rgba(140,47,101,.6) 48%,rgba(140,47,101,.2) 62%,rgba(0,0,0,0) 71%)}
-.d-simple.s-speaking .lvl{opacity:1;border:3px solid #ffa8e2;transition:transform 60ms linear}
-.d-simple.s-muted .lvl{opacity:1;border:2px solid #555;transform:scale(.7)}
-.d-simple.s-offline .core,.d-simple.s-reconnecting .core,.d-simple.s-connecting .core{opacity:1;background:radial-gradient(circle,#4a2e00 0%,#241600 45%,rgba(0,0,0,0) 71%);animation:orb-pulse 2.4s ease-in-out infinite}
-.d-simple.s-listening .lvl{box-shadow:0 0 16px rgba(127,240,255,.5),inset 0 0 16px rgba(127,240,255,.3)}
+.d-simple.s-speaking .core{opacity:1;animation:orb-env 1.7s linear infinite}
+.d-simple.s-offline .core,.d-simple.s-reconnecting .core,.d-simple.s-connecting .core{opacity:1;animation:orb-pulse 2.4s ease-in-out infinite}
+/* the membrane: listening, thinking, speaking (the amber states deform the body only); muted: its static grey ring */
+.d-simple.s-listening .lvl,.d-simple.s-thinking .lvl,.d-simple.s-speaking .lvl{opacity:1}
+.d-simple.s-muted .lvl{opacity:1}
 /* speaking = the listening look with the cyan turned pink at the same HSL lightness (hue 186 -> 325); the blue streak in the cloud stays */
-.d-simple.s-speaking .lvl{box-shadow:0 0 16px rgba(255,128,212,.5),inset 0 0 16px rgba(255,128,212,.3)}
 .d-simple.s-speaking .halo{background:radial-gradient(circle,rgba(255,128,212,.2) 0%,rgba(140,47,101,.16) 38%,rgba(140,47,101,.05) 56%,rgba(0,0,0,0) 70%)}
 .d-simple.s-speaking .flow::before{background:radial-gradient(circle at 30% 34%,rgba(255,232,247,.5) 0%,rgba(255,232,247,0) 30%),radial-gradient(circle at 70% 60%,rgba(60,150,255,.42) 0%,rgba(60,150,255,0) 34%),radial-gradient(circle at 58% 24%,rgba(255,128,212,.3) 0%,rgba(255,128,212,0) 26%),radial-gradient(circle at 36% 72%,rgba(255,120,199,.26) 0%,rgba(255,120,199,0) 28%)}
-.d-simple.s-speaking .gyro{background:radial-gradient(ellipse 40% 22% at 50% 15%,rgba(255,255,255,.85) 0%,rgba(255,255,255,.25) 55%,rgba(255,255,255,0) 100%),radial-gradient(ellipse 60% 30% at 50% 97%,rgba(255,128,212,.5) 0%,rgba(255,128,212,0) 100%);box-shadow:inset 0 0 0 1px rgba(255,232,247,.22),inset 0 -14px 22px -12px rgba(255,168,226,.7),inset 0 16px 26px -16px rgba(255,255,255,.8)}
 .d-simple.s-listening .halo,.d-simple.s-speaking .halo{opacity:1;animation:orb-halo 6.4s ease-in-out infinite}
 .d-simple.s-thinking .halo{opacity:1;animation:orb-halo 4.8s ease-in-out infinite}
 .d-simple.s-listening .flow,.d-simple.s-speaking .flow{opacity:1}
 .d-simple.s-thinking .flow{opacity:.55}
 .d-simple.s-listening .flow::before,.d-simple.s-thinking .flow::before{animation:orb-flow 18s linear infinite}
 .d-simple.s-speaking .flow::before{animation:orb-flow 7s linear infinite}
-.d-simple.s-listening .gyro,.d-simple.s-speaking .gyro,.d-simple.s-thinking .gyro{opacity:1}
-.d-simple.s-offline .gyro,.d-simple.s-reconnecting .gyro,.d-simple.s-connecting .gyro{opacity:.16}
 @keyframes orb-alive{0%,100%{transform:scale(.9)}50%{transform:scale(.96)}}
 @keyframes orb-swell{0%{opacity:.2;transform:scale(.7)}55%{opacity:1;transform:scale(1)}100%{opacity:.55;transform:scale(.86)}}
 @keyframes orb-breath{0%,100%{opacity:.55;transform:scale(.86)}50%{opacity:.35;transform:scale(.8)}}
@@ -66,7 +59,7 @@ html,body{margin:0;height:100%;background:#000;color:#333;font-family:-apple-sys
 @keyframes orb-pulse{0%,100%{opacity:1}50%{opacity:.25}}
 @keyframes orb-halo{0%,100%{opacity:.55}50%{opacity:1}}
 @keyframes orb-flow{0%{transform:rotate(0deg)}100%{transform:rotate(360deg)}}
-@media (prefers-reduced-motion:reduce){#orbm,.orb .flow,.orb .gyro{transform:none}}
+@media (prefers-reduced-motion:reduce){#orbm,.orb .flow{transform:none}}
 /* show_word (debug): the display() word under the orb */
 #w{position:fixed;left:0;right:0;bottom:calc(64px + env(safe-area-inset-bottom));text-align:center;font-size:7vw;font-weight:600;letter-spacing:.02em;color:#2a2a2a;pointer-events:none}
 #setup{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:28px;background:#000}
@@ -79,10 +72,14 @@ button:disabled{color:#444;border-color:#1a1a1a}
    still. #setup is removed by tap 2, so the pulse never runs while riding (page_orb_test allows .sorb only). */
 .sorb{width:min(60vw,60vh);height:min(60vw,60vh);border-radius:50%;border:0;padding:0;background:transparent;position:relative;flex:none}
 .sorb[hidden]{display:none}
-.sorb .core{position:absolute;inset:0;border-radius:50%;background:radial-gradient(circle,#e8fdff 0%,#a8f7ff 14%,#7ff0ff 30%,rgba(47,124,140,.6) 48%,rgba(47,124,140,.2) 62%,rgba(0,0,0,0) 71%);transition:opacity .3s ease}
+.sorb .core{position:absolute;inset:0;border-radius:50%;transition:opacity .3s ease}
+/* 12 Dec 2026: the setup orb is the running orb at rest, drawn once by orb.js (rideOrbStill) on this canvas */
+.sorb .still{position:absolute;inset:-12%;width:124%;height:124%;pointer-events:none}
 .sorb:enabled .core{animation:sorb-pulse 2s ease-in-out infinite}
 .sorb:disabled .core{opacity:.35;animation:none}
-@keyframes sorb-pulse{0%,100%{opacity:.55;transform:scale(.9)}50%{opacity:1;transform:scale(1)}}
+@keyframes sorb-pulse{0%,100%{transform:scale(.9)}50%{transform:scale(1)}}   /* full brightness like the running orb; it breathes a little deeper, so it still says "tap me" */
+.sorb .halo{position:absolute;inset:-16%;border-radius:50%;pointer-events:none;background:radial-gradient(circle,rgba(127,240,255,.2) 0%,rgba(47,124,140,.16) 38%,rgba(47,124,140,.05) 56%,rgba(0,0,0,0) 70%)}   /* the running orb's halo */
+.sorb:disabled .halo{opacity:.35}
 /* R3-6: the mic indicator, apart from the state colours: red dot = audio can leave the phone (STT open / gate
    open), grey ring = mic captured for the on-phone wake word only, crossed ring = every mic track stopped (off) or
    muted by the MUTE button (round 3: same cross, class muted) */
@@ -110,12 +107,18 @@ button:disabled{color:#444;border-color:#1a1a1a}
 /* WP6 (D5, P6): the reset reveal. A visible grabber (a short grey pill, 44 px of touch height) near the bottom edge, held
    above the iOS home-indicator zone by the safe-area inset + 28 px; an upward drag from it opens the panel: the long red
    bar (hold 3 s: the fill runs while held, release or movement cancels) and the MUTE button. Everything inside #reveal
-   carries data-no-dbltap (no tap wake from here). The fill is a CSS transition: no timer, no animation frame. */
-#reveal{position:fixed;left:0;right:0;bottom:calc(28px + env(safe-area-inset-bottom));display:flex;flex-direction:column-reverse;align-items:center;gap:16px;z-index:4;-webkit-touch-callout:none}
-#reveal[hidden],#rpanel[hidden]{display:none}
-#grab{width:160px;height:44px;display:flex;align-items:center;justify-content:center;touch-action:none}
+   carries data-no-dbltap (no tap wake from here). The fill is a CSS transition: no timer, no animation frame.
+   Dec: the panel glides up when it opens and down when it closes (transform + opacity, CSS only). Closed is still the
+   hidden attribute, drawn as moved down, transparent and invisible (visibility after the glide) instead of display:none;
+   #reveal takes no touches while closed except on the grabber, so a double tap on the empty screen still wakes. */
+#reveal{position:fixed;left:0;right:0;bottom:calc(28px + env(safe-area-inset-bottom));display:flex;flex-direction:column-reverse;align-items:center;gap:16px;z-index:4;-webkit-touch-callout:none;pointer-events:none}
+#reveal[hidden]{display:none}
+#reveal.open{pointer-events:auto}
+#grab{width:160px;height:44px;display:flex;align-items:center;justify-content:center;touch-action:none;pointer-events:auto}
 #grab::after{content:'';width:56px;height:5px;border-radius:3px;background:#3a3a3a}
-#rpanel{display:flex;flex-direction:column;align-items:center;gap:16px}
+#rpanel{display:flex;flex-direction:column;align-items:center;gap:16px;transition:transform 300ms cubic-bezier(.22,1,.36,1),opacity 220ms ease-out,visibility 0s}
+#rpanel[hidden]{transform:translateY(48px);opacity:0;visibility:hidden;pointer-events:none;transition:transform 240ms ease-in,opacity 200ms ease-in,visibility 0s 240ms}
+@media (prefers-reduced-motion:reduce){#rpanel,#rpanel[hidden]{transition:none}}
 #resetbar{position:relative;width:88vw;height:72px;border-radius:14px;background:#2a0505;border:1px solid #6a1010;overflow:hidden;touch-action:none}
 #resetfill{position:absolute;inset:0;background:#d01818;transform:scaleX(0);transform-origin:left center}
 #resetbar.holding #resetfill{transform:scaleX(1);transition:transform 3s linear}
@@ -124,19 +127,19 @@ button:disabled{color:#444;border-color:#1a1a1a}
 <div id="orb" class="orb d-simple s-sleep" aria-hidden="true">
   <div id="orbm">
     <div class="halo"></div>
-    <div id="orbl" class="lvl"></div>
-    <div id="orbc" class="core"><div class="flow"></div><div class="gyro"></div></div>
+    <canvas id="orbl" class="lvl"></canvas>
+    <div id="orbc" class="core"><canvas id="orbb"></canvas><div class="flow"></div></div>
   </div>
 </div>
 <div id="w"></div>
 <div id="setup" data-no-dbltap>
-  <button id="b1" class="sorb" aria-label="start: mic, audio and motion"><span class="core"></span></button>
+  <button id="b1" class="sorb" aria-label="start: mic, audio and motion"><span class="halo"></span><span class="core"><canvas id="b1c" class="still"></canvas><span class="flow"></span></span></button>
   <div id="tap">Tap</div>
   <div id="note"></div>
 </div>
 <div id="status" role="status"></div>
 <div id="rv" data-no-dbltap hidden>
-  <button id="rvb" class="sorb" aria-label="tap: the mic again"><span class="core"></span></button>
+  <button id="rvb" class="sorb" aria-label="tap: the mic again"><span class="halo"></span><span class="core"><canvas id="rvbc" class="still"></canvas><span class="flow"></span></span></button>
   <div class="tapw">Tap</div>
 </div>
 <div id="diag" aria-hidden="true"></div>
@@ -156,6 +159,7 @@ button:disabled{color:#444;border-color:#1a1a1a}
 <script src="telemetry.js"></script>
 <script src="gesture.js"></script>
 <script src="orb_motion.js"></script>
+<script src="orb_fluid.js"></script>
 <script src="orb.js"></script>
 <script src="reset.js"></script>
 <script src="live.js"></script>
@@ -195,20 +199,43 @@ function firstHello(ms) {
 
 // ---- display: the orb (orb.js, WP5) on black; the status word only with show_word (debug, hello cfg.word)
 let shown = '';
-const orb = RideOrb({root: $('orb'), level: $('orbl'), motion: $('orbm')});
+// 12 Dec 2026, the fluid orb: the drop on #orbb, the membrane on #orbl; reduced motion: nothing drawn beyond the state paint
+const orb = RideOrb({root: $('orb'), level: $('orbl'), body: $('orbb'), motion: $('orbm')}, {reduced: () => reducedMotion()});
 const clock = () => (typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now());
 // P4: the orb moves with the bike (orb_motion.js). Gain from hello cfg.orb_motion (0 = off); reduced motion = off.
 // gdown: iOS Safari's accelerometer vector points down at rest, the W3C one (Android) up.
-const reducedMotion = () => { try { return typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (e) { return false; } };
+const reducedMq = (() => { try { return typeof matchMedia === 'function' ? matchMedia('(prefers-reduced-motion: reduce)') : null; } catch (e) { return null; } })();
+const reducedMotion = () => { try { return !!(reducedMq && reducedMq.matches); } catch (e) { return false; } };   // the query list is made once (it is read on every motion event)
+// the canvases are painted once when the page comes back (Safari may drop backing stores in the background) or resizes
+document.addEventListener('visibilitychange', () => { if (document.visibilityState !== 'hidden') orb.repaint(); });
+addEventListener('pageshow', () => orb.repaint());
+addEventListener('resize', () => orb.resize());
+// the setup orbs (the Tap button and the mic-revive Tap): the running orb at rest, drawn once (no timer, no frame)
+function paintStill() { const sz = ($('b1') && $('b1').clientWidth) || Math.round(0.6 * Math.min(window.innerWidth || 400, window.innerHeight || 400));
+  for (const id of ['b1c', 'rvbc']) { try { if ($(id)) rideOrbStill($(id), {size: sz}); } catch (e) {} } }
+paintStill();
+document.addEventListener('visibilitychange', () => { if (document.visibilityState !== 'hidden') paintStill(); });
+addEventListener('pageshow', paintStill);
 const screenAngle = () => { const s = typeof screen !== 'undefined' && screen.orientation; return s && Number.isFinite(s.angle) ? s.angle : (typeof window.orientation === 'number' ? window.orientation : 0); };
 const orbMotion = RideOrbMotion({gain: rideOrbMotionGain({}, reducedMotion()), gdown: !/Android/.test(navigator.userAgent || '')});
 orb.setMotion(orbMotion);
+let replySeen = null;                    // 0.4.3: the last reply turn render() decided the reply-in-sleep open for
 function render() {
   const d = C.display();
+  // reply in sleep: an answer to the rider's own turn that starts while the gate sleeps (the window timer cut him and
+  // the server kept his words) opens the gate into speaking, so her end leaves the usual window, not instant sleep.
+  // Decided once per turn, when its audio first shows (review: an UNMUTE or a failed probe mid-reply opens nothing)
+  if (d === 'speaking' && typeof gate !== 'undefined' && gate) {
+    const tn = C.speakingTurn();
+    if (tn !== replySeen) {
+      replySeen = tn;
+      if (gate.state() === 'sleep' && C.riderReply() && replyMayOpen()) gate.replyOpen();
+    }
+  }
   if (typeof gate !== 'undefined' && gate) gate.setSpeaking(d === 'speaking');
   if (d === shown) return;
   shown = d;
-  orb.show(d);
+  try { orb.show(d); } catch (e) { diag('orb: ' + e); }   // a drawing error never stops the rest of render()
   $('w').textContent = cfg.word === true ? d : '';
   if ('mediaSession' in navigator) {
     try { navigator.mediaSession.metadata = new MediaMetadata({title: 'Hermes-Ride · ' + d, artist: 'Hermes-Ride'}); } catch (e) {}
@@ -408,7 +435,7 @@ function sendPcm(f) {
   }
 }
 const gate = RideGate({engine: 'sherpa'}, ev => {
-  if (ev.e === 'open') { if (!live.start() && route === 'phone') stt.open(); listening(); showMic(); }   // R4-3: live takes the window
+  if (ev.e === 'open') { const lv = gate.state() !== 'speaking' && live.start(); if (!lv && route === 'phone') stt.open(); listening(); showMic(); }   // R4-3: live takes the window; 0.4.3: never for a reply-opened gate
   else if (ev.e === 'close') { live.end('window'); stt.close(); pcmBatch = []; if (route === 'server') srvStt = null; listening(); flushUsage(); showMic(); }
   else if (ev.e === 'audio') {
     if (live.active()) live.audio(ev.pcm);          // R4-3/4: the live session hears the rider, not Ride's STT
@@ -856,6 +883,8 @@ function paintMute() {
   const b = $('mute'); if (!b) return;
   b.textContent = muted ? 'UNMUTE' : 'MUTE'; b.classList.toggle('on', muted); b.setAttribute('aria-pressed', String(muted));
 }
+// reply in sleep (render): only a live, unmuted, unstopped mic may open the gate for her reply
+function replyMayOpen() { return micStarted > 0 && !capStopped && !muted; }
 function setMuted(on) {
   // D4: once the mic has started, not "while a track is held": a revive empties micTracks for its whole getUserMedia
   // wait, and a MUTE pressed then must not be lost (the fresh worklet handler reads the flag)
@@ -1046,6 +1075,14 @@ function onAck(m) {
   outbox.ack(m.upto);
   if (lastBatchFull && outbox.size() && outbox.size() < before) { lastBatchFull = false; flushTelemetry(true); }
 }
+// the orb's canvas draws and ring redraws in the last minute, in the ride log's summary row (12 Dec: the fluid orb's
+// cost at cruise is measured on the ride, not guessed)
+let orbDrawsAt = 0, orbRingAt = 0;
+function orbMinute(s) {
+  if (!s || typeof s !== 'object') return s;
+  try { const st = orb.stats(); s.orb_draws = st.draws - orbDrawsAt; s.orb_ring = st.levelWrites - orbRingAt; orbDrawsAt = st.draws; orbRingAt = st.levelWrites; } catch (e) {}
+  return s;
+}
 function telemetryTick() {
   const rec = tel.tick(Date.now()), mic = gate.levels();   // R8 (A0): this second's mic levels ride along
   if (rec && mic) rec.mic = mic;
@@ -1057,7 +1094,7 @@ function telemetryTick() {
   orbMotion.setCal(tel.calibration()); orbMotion.setScreenAngle(screenAngle());   // P4: once a second, no new timer
   if (gate.state() !== 'sleep') sendSensors();
   flushTelemetry(false); flushUsage();
-  if (Date.now() - lastSummary >= 1000 * (cfg.summary_s || 60)) { lastSummary = Date.now(); send({t: 'summary', ride: RIDE, s: tel.minuteStats(Date.now())}); }
+  if (Date.now() - lastSummary >= 1000 * (cfg.summary_s || 60)) { lastSummary = Date.now(); send({t: 'summary', ride: RIDE, s: orbMinute(tel.minuteStats(Date.now()))}); }
 }
 
 // ---- screen wake lock (screen stays on and black), re-acquired when released

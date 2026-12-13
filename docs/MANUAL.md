@@ -66,10 +66,12 @@ readings, so a stable mount matters.
 | Black | Asleep: waiting for the wake word |
 | Blue, breathing | Listening |
 | Bright white, then slow breaths | Thinking |
-| Blue with a pulse | Speaking |
+| Pink with a pulse | Speaking |
 | Slow amber pulse | Connecting or offline (you also hear "Lost the connection, reconnecting.") |
 
-The orb leans like a spirit level, squashes under braking and wobbles over bumps. That is the bike, not a fault.
+The orb is a drop of fluid. Braking draws it into a tail up the screen, accelerating into a tail down the screen; hard
+braking or acceleration (0.4 g and more) tears the ring around it and sheds a few sparks. Leaning slides it left or
+right. That is the bike, not a fault.
 
 ## Mute
 1. Swipe up from the grey grabber at the bottom edge. The red **RESET** bar and the **MUTE** button appear.

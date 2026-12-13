@@ -89,25 +89,33 @@ class Page(unittest.TestCase):
     def test_page_mute(self):                     # round 3, A2: one-tap MUTE / UNMUTE replaces the stop button
         self.check('page_mute_test.js', 64)
 
+    def test_page_reply_in_sleep(self):           # 0.4.3: a reply to the rider's own turn opens the window even from sleep
+        self.check('page_reply_sleep_test.js', 18)
+
     def test_page_tap_to_wake(self):              # 10 Nov: double tap wakes like "Hey Lana"; no mute; #stop as big as #resetbar
         self.check('page_tapwake_test.js', 38)
 
     def test_page_orb(self):                      # WP5: orb states, static sleep, 60 Hz level (1 Dec), thinking beats, layout
-        res = self.check('page_orb_test.js', 100)
+        res = self.check('page_orb_test.js', 124)
         for state, b in res['battery'].items():
             self.assertEqual((b['js_timers_per_s'], b['animation_frames_per_s']), (0, 0), state)
             self.assertLessEqual(b['style_ticks_per_s'], 60, state)      # P4: level ring + motion frame share the grid
+            self.assertLessEqual(b['canvas_draws_per_s'], 60, state)     # 12 Dec 2026: the fluid orb paints on that grid
         self.assertLessEqual(res['battery']['listening']['level_writes_per_s'], 60)
         self.assertEqual(res['battery']['sleep']['motion_frames_per_s'], 0)
+        self.assertEqual(res['battery']['sleep']['canvas_draws_per_s'], 0)
 
-    def test_orb_motion(self):                    # P4: lean from gyro + turn rate (not accel roll), brake, bump, gain
-        self.check('orb_motion_test.js', 77)
+    def test_orb_motion(self):                    # P4: lean from gyro + turn rate (not accel roll), lon, mount; 12 Dec 2026
+        self.check('orb_motion_test.js', 52)      # fluid orb: bump/load/sway/squash frame removed (was 77 checks)
 
-    def test_page_reset(self):                    # WP6: grabber reveal, 3 s hold sends once, reload, #stop inside
-        self.check('page_reset_test.js', 56)
+    def test_orb_fluid(self):                     # 12 Dec 2026: the fluid orb's drop, membrane, tear at 0.4 g, particles
+        self.check('orb_fluid_test.js', 75)
+
+    def test_page_reset(self):                   # WP6: grabber reveal, 3 s hold sends once, reload, #stop inside
+        self.check('page_reset_test.js', 70)
 
     def test_page_setup_orb(self):                # WP7: the two setup taps are the orb, text beneath, flow unchanged
-        self.check('page_setup_orb_test.js', 20)
+        self.check('page_setup_orb_test.js', 22)
 
     def test_page_recognition_recovery(self):     # index.html phone route: session-start deadline, truthful back
         self.check('page_recovery_test.js', 20)
